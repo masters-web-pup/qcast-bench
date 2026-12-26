@@ -26,7 +26,7 @@ jobs:
         run: |
           mkdir -p results
           lscpu > results/cpu_info.txt
-          /opt/openssl-3.5/bin/openssl speed -seconds 3 mldsa44 mldsa65 | tee results/mldsa_speed.txt
+          /opt/openssl-3.5/bin/openssl speed -seconds 3 ML-DSA-44 ML-DSA-65 | tee results/mldsa_speed.txt
 
       - name: Run handshake sweep over netem
         run: |
@@ -59,9 +59,9 @@ jobs:
             pkg-config libclang-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           export PATH="$HOME/.cargo/bin:$PATH"
-          git clone --depth 1 --branch v3.2.0 https://github.com/shadow/shadow.git /tmp/shadow
+          git clone --depth 1 --branch v3.3.0 https://github.com/shadow/shadow.git /tmp/shadow
           cd /tmp/shadow
-          ./setup build --clean --test --jobs $(nproc)
+          ./setup build --clean --jobs $(nproc)
           ./setup install
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
