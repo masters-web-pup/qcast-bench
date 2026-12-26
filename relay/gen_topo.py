@@ -1,0 +1,58 @@
+import argparse
+import random
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--nodes", type=int, default=100)
+    parser.add_argument("--bin", required=True)
+    parser.add_argument("--out", default="shadow.yaml")
+    args = parser.parse_args()
+
+    rng = random.Random(42)
+    n = args.nodes
+    bws = ["25 Mbit" if rng.random() < 0.80 else "1 Gbit" for _ in range(n)]
+
+    lines = [
+        "general:",
+        "  stop_time: 20s",
+        "  model_unblocked_syscall_latency: true",
+        "network:",
+        "  graph:",
+        "    type: gml",
+        "    inline: |",
+        "      graph [",
+        "        directed 0",
+        '        node [ id 0 host_bandwidth_down "1 Gbit" host_bandwidth_up "1 Gbit" ]',
+        '        edge [ source 0 target 0 latency "50 ms" packet_loss 0.0 ]',
+        "      ]",
+        "hosts:",
+    ]
+
+    for i in range(n):
+        peers = set()
+        while len(peers) < 8:
+            p = rng.randrange(n)
+            if p != i:
+                peers.add(p)
+        peer_str = ",".join(f"node{p}:5000" for p in sorted(peers))
+        origin_flag = " -origin" if i == 0 else ""
+
+        lines += [
+            f"  node{i}:",
+            "    network_node_id: 0",
+            f'    bandwidth_down: "{bws[i]}"',
+            f'    bandwidth_up: "{bws[i]}"',
+            "    processes:",
+            f"      - path: {Path(args.bin).resolve()}",
+            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str}{origin_flag}"',
+            "        start_time: 1s",
+        ]
+
+    Path(args.out).write_text("\n".join(lines) + "\n")
+    print(f"Generated {args.out} for {n} nodes.")
+
+
+if __name__ == "__main__":
+    main()
