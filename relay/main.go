@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/reedsolomon"
@@ -29,6 +31,7 @@ const (
 	RMaxRoots    = 2
 	MsgChunk     = 1
 	MsgPullReq   = 2
+	MsgFullProof = 3
 )
 
 type shadowConn struct{ net.PacketConn }
@@ -45,6 +48,7 @@ type ChunkFrame struct {
 
 type RelayNode struct {
 	ID            uint32
+	Mode          string
 	mu            sync.Mutex
 	verifiedRoots map[[32]byte]bool
 	rootCount     map[uint64]int
@@ -56,15 +60,19 @@ type RelayNode struct {
 	repairArmed   map[[32]byte]bool
 	peers         []quic.Connection
 	rs            reedsolomon.Encoder
+	egressBytes   atomic.Uint64
+	pullSent      atomic.Uint64
+	pullServed    atomic.Uint64
 }
 
-func NewRelayNode(id uint32) *RelayNode {
+func NewRelayNode(id uint32, mode string) *RelayNode {
 	enc, err := reedsolomon.New(DataShards, ParityShards)
 	if err != nil {
 		log.Fatal(err)
 	}
 	return &RelayNode{
 		ID:            id,
+		Mode:          mode,
 		verifiedRoots: make(map[[32]byte]bool),
 		rootCount:     make(map[uint64]int),
 		chunks:        make(map[[32]byte]map[uint8][]byte),
@@ -83,7 +91,19 @@ func (n *RelayNode) addPeer(conn quic.Connection) {
 	n.mu.Unlock()
 }
 
-func (n *RelayNode) verifyMerkle(payload []byte) [32]byte {
+func computeMerkleRoot(shards [][]byte) [32]byte {
+	h := sha3.NewLegacyKeccak256()
+	for _, s := range shards {
+		sh := sha3.NewLegacyKeccak256()
+		sh.Write(s)
+		h.Write(sh.Sum(nil))
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func (n *RelayNode) verifyLeaf(payload []byte) [32]byte {
 	h := sha3.NewLegacyKeccak256()
 	h.Write(payload)
 	var out [32]byte
@@ -125,8 +145,9 @@ func (n *RelayNode) armRepairTimer(rootID [32]byte) {
 			peersCopy := append([]quic.Connection(nil), n.peers...)
 			n.mu.Unlock()
 
+			n.pullSent.Add(1)
 			for _, p := range peersCopy {
-				go sendPullReq(p, rootID, haveMask)
+				go n.sendPullReq(p, rootID, haveMask)
 			}
 		}
 	}()
@@ -158,13 +179,16 @@ func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMas
 	}
 	n.mu.Unlock()
 
+	if len(toSend) > 0 {
+		n.pullServed.Add(1)
+	}
 	for _, f := range toSend {
-		go sendChunk(conn, f)
+		go n.sendChunk(conn, f)
 	}
 }
 
 func (n *RelayNode) handleChunk(f ChunkFrame) {
-	_ = n.verifyMerkle(f.Payload)
+	_ = n.verifyLeaf(f.Payload)
 
 	n.mu.Lock()
 	if !n.verifiedRoots[f.RootID] {
@@ -199,7 +223,7 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 		next := f
 		next.Height = f.Height - 1
 		for _, peer := range n.selectTreeChildren(f.ChunkIdx, f.Height) {
-			go sendChunk(peer, next)
+			go n.sendChunk(peer, next)
 		}
 	}
 
@@ -208,12 +232,45 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 		n.decoded[f.RootID] = true
 		shards := make([][]byte, TotalShards)
 		for idx, data := range n.chunks[f.RootID] {
-			shards[idx] = data
+			buf := make([]byte, len(data))
+			copy(buf, data)
+			shards[idx] = buf
 		}
 		n.mu.Unlock()
-		_ = n.rs.Reconstruct(shards)
+
+		if err := n.rs.Reconstruct(shards); err != nil {
+			return
+		}
+		// Mandatory RS codeword re-encode & Merkle root consistency check
+		reRoot := computeMerkleRoot(shards)
+		if !bytes.Equal(reRoot[:], f.RootID[:]) {
+			return
+		}
 		elapsedMs := float64(time.Now().UnixNano()-f.SendNs) / 1e6
-		fmt.Printf("DECODED node=%d slot=%d latency_ms=%.2f\n", n.ID, f.Slot, elapsedMs)
+		fmt.Printf("DECODED node=%d slot=%d agg=%d latency_ms=%.2f\n", n.ID, f.Slot, f.AggID, elapsedMs)
+	}
+}
+
+func (n *RelayNode) handleFullProof(rootID [32]byte, slot uint64, aggID uint32, sendNs int64, payload []byte) {
+	n.mu.Lock()
+	if n.decoded[rootID] {
+		n.mu.Unlock()
+		return
+	}
+	n.decoded[rootID] = true
+	peersCopy := append([]quic.Connection(nil), n.peers...)
+	n.mu.Unlock()
+
+	elapsedMs := float64(time.Now().UnixNano()-sendNs) / 1e6
+	fmt.Printf("DECODED node=%d slot=%d agg=%d latency_ms=%.2f\n", n.ID, slot, aggID, elapsedMs)
+
+	// Store-and-forward GossipSub mesh fanout (D = 8)
+	limit := 8
+	if len(peersCopy) < limit {
+		limit = len(peersCopy)
+	}
+	for i := 0; i < limit; i++ {
+		go n.sendFullProof(peersCopy[i], rootID, slot, aggID, sendNs, payload)
 	}
 }
 
@@ -227,7 +284,8 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 		if _, err := io.ReadFull(s, tbuf); err != nil {
 			continue
 		}
-		if tbuf[0] == MsgChunk {
+		switch tbuf[0] {
+		case MsgChunk:
 			hdr := make([]byte, 58)
 			if _, err := io.ReadFull(s, hdr); err != nil {
 				continue
@@ -245,7 +303,8 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 				continue
 			}
 			n.handleChunk(f)
-		} else if tbuf[0] == MsgPullReq {
+
+		case MsgPullReq:
 			req := make([]byte, 36)
 			if _, err := io.ReadFull(s, req); err != nil {
 				continue
@@ -254,11 +313,28 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 			copy(rootID[:], req[0:32])
 			haveMask := binary.BigEndian.Uint32(req[32:36])
 			n.handlePullReq(c, rootID, haveMask)
+
+		case MsgFullProof:
+			hdr := make([]byte, 56)
+			if _, err := io.ReadFull(s, hdr); err != nil {
+				continue
+			}
+			var rootID [32]byte
+			copy(rootID[:], hdr[0:32])
+			slot := binary.BigEndian.Uint64(hdr[32:40])
+			aggID := binary.BigEndian.Uint32(hdr[40:44])
+			sendNs := int64(binary.BigEndian.Uint64(hdr[44:52]))
+			plen := binary.BigEndian.Uint32(hdr[52:56])
+			payload := make([]byte, plen)
+			if _, err := io.ReadFull(s, payload); err != nil {
+				continue
+			}
+			n.handleFullProof(rootID, slot, aggID, sendNs, payload)
 		}
 	}
 }
 
-func sendChunk(conn quic.Connection, f ChunkFrame) {
+func (n *RelayNode) sendChunk(conn quic.Connection, f ChunkFrame) {
 	stream, err := conn.OpenUniStreamSync(context.Background())
 	if err != nil {
 		return
@@ -273,11 +349,12 @@ func sendChunk(conn quic.Connection, f ChunkFrame) {
 	hdr[46] = f.Height
 	binary.BigEndian.PutUint64(hdr[47:55], uint64(f.SendNs))
 	binary.BigEndian.PutUint32(hdr[55:59], uint32(len(f.Payload)))
-	_, _ = stream.Write(hdr)
-	_, _ = stream.Write(f.Payload)
+	w1, _ := stream.Write(hdr)
+	w2, _ := stream.Write(f.Payload)
+	n.egressBytes.Add(uint64(w1 + w2))
 }
 
-func sendPullReq(conn quic.Connection, rootID [32]byte, haveMask uint32) {
+func (n *RelayNode) sendPullReq(conn quic.Connection, rootID [32]byte, haveMask uint32) {
 	stream, err := conn.OpenUniStreamSync(context.Background())
 	if err != nil {
 		return
@@ -287,7 +364,26 @@ func sendPullReq(conn quic.Connection, rootID [32]byte, haveMask uint32) {
 	buf[0] = MsgPullReq
 	copy(buf[1:33], rootID[:])
 	binary.BigEndian.PutUint32(buf[33:37], haveMask)
-	_, _ = stream.Write(buf)
+	w, _ := stream.Write(buf)
+	n.egressBytes.Add(uint64(w))
+}
+
+func (n *RelayNode) sendFullProof(conn quic.Connection, rootID [32]byte, slot uint64, aggID uint32, sendNs int64, payload []byte) {
+	stream, err := conn.OpenUniStreamSync(context.Background())
+	if err != nil {
+		return
+	}
+	defer stream.Close()
+	hdr := make([]byte, 57)
+	hdr[0] = MsgFullProof
+	copy(hdr[1:33], rootID[:])
+	binary.BigEndian.PutUint64(hdr[33:41], slot)
+	binary.BigEndian.PutUint32(hdr[41:45], aggID)
+	binary.BigEndian.PutUint64(hdr[45:53], uint64(sendNs))
+	binary.BigEndian.PutUint32(hdr[53:57], uint32(len(payload)))
+	w1, _ := stream.Write(hdr)
+	w2, _ := stream.Write(payload)
+	n.egressBytes.Add(uint64(w1 + w2))
 }
 
 func generateSelfSignedTLS() *tls.Config {
@@ -306,9 +402,11 @@ func main() {
 	listen := flag.String("listen", "0.0.0.0:5000", "UDP listen address")
 	peersFlag := flag.String("peers", "", "comma-separated peer host:port list")
 	isOrigin := flag.Bool("origin", false, "originate 256 KiB proof broadcast")
+	mode := flag.String("mode", "qcast", "qcast or gossipsub")
+	proofs := flag.Int("proofs", 1, "number of concurrent 256 KiB proofs")
 	flag.Parse()
 
-	node := NewRelayNode(uint32(*id))
+	node := NewRelayNode(uint32(*id), *mode)
 	tlsCfg := generateSelfSignedTLS()
 	qCfg := &quic.Config{
 		MaxIdleTimeout:          60 * time.Second,
@@ -355,44 +453,69 @@ func main() {
 		}
 	}
 
+	// Print telemetry summary before Shadow stop_time
+	go func() {
+		time.Sleep(15 * time.Second)
+		fmt.Printf("STATS node=%d mode=%s egress_bytes=%d pull_sent=%d pull_served=%d\n",
+			node.ID, node.Mode, node.egressBytes.Load(), node.pullSent.Load(), node.pullServed.Load())
+	}()
+
 	if *isOrigin {
 		time.Sleep(4 * time.Second)
-		proof := make([]byte, 256*1024)
-		_, _ = rand.Read(proof)
-		shards, _ := node.rs.Split(proof)
-		_ = node.rs.Encode(shards)
+		for pIdx := 0; pIdx < *proofs; pIdx++ {
+			proof := make([]byte, 256*1024)
+			_, _ = rand.Read(proof)
+			sendNs := time.Now().UnixNano()
+			aggID := uint32(pIdx + 1)
 
-		var rootID [32]byte
-		_, _ = rand.Read(rootID[:])
-		sendNs := time.Now().UnixNano()
+			if *mode == "gossipsub" {
+				var rootID [32]byte
+				_, _ = rand.Read(rootID[:])
+				node.mu.Lock()
+				node.decoded[rootID] = true
+				peersCopy := append([]quic.Connection(nil), node.peers...)
+				node.mu.Unlock()
+				limit := 8
+				if len(peersCopy) < limit {
+					limit = len(peersCopy)
+				}
+				for i := 0; i < limit; i++ {
+					go node.sendFullProof(peersCopy[i], rootID, 1, aggID, sendNs, proof)
+				}
+			} else {
+				shards, _ := node.rs.Split(proof)
+				_ = node.rs.Encode(shards)
+				rootID := computeMerkleRoot(shards)
 
-		node.mu.Lock()
-		node.verifiedRoots[rootID] = true
-		node.sendNs[rootID] = sendNs
-		node.slotOf[rootID] = 1
-		node.aggOf[rootID] = 1
-		node.chunks[rootID] = make(map[uint8][]byte)
-		for j := 0; j < TotalShards; j++ {
-			node.chunks[rootID][uint8(j)] = shards[j]
-		}
-		node.decoded[rootID] = true
-		node.mu.Unlock()
+				node.mu.Lock()
+				node.verifiedRoots[rootID] = true
+				node.sendNs[rootID] = sendNs
+				node.slotOf[rootID] = 1
+				node.aggOf[rootID] = aggID
+				node.chunks[rootID] = make(map[uint8][]byte)
+				for j := 0; j < TotalShards; j++ {
+					node.chunks[rootID][uint8(j)] = shards[j]
+				}
+				node.decoded[rootID] = true
+				node.mu.Unlock()
 
-		for j := 0; j < TotalShards; j++ {
-			f := ChunkFrame{
-				RootID:   rootID,
-				Slot:     1,
-				AggID:    1,
-				ChunkIdx: uint8(j),
-				Height:   6,
-				SendNs:   sendNs,
-				Payload:  shards[j],
+				for j := 0; j < TotalShards; j++ {
+					f := ChunkFrame{
+						RootID:   rootID,
+						Slot:     1,
+						AggID:    aggID,
+						ChunkIdx: uint8(j),
+						Height:   6,
+						SendNs:   sendNs,
+						Payload:  shards[j],
+					}
+					for _, peer := range node.selectTreeChildren(uint8(j), 6) {
+						go node.sendChunk(peer, f)
+					}
+				}
 			}
-			for _, peer := range node.selectTreeChildren(uint8(j), 6) {
-				go sendChunk(peer, f)
-			}
 		}
-		fmt.Printf("ORIGIN_SENT node=%d slot=1\n", node.ID)
+		fmt.Printf("ORIGIN_SENT node=%d mode=%s proofs=%d\n", node.ID, *mode, *proofs)
 	}
 
 	select {}
