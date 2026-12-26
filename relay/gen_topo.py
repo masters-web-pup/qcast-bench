@@ -57,6 +57,10 @@ def main():
             f"      - path: {Path(args.bin).resolve()}",
             f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str}{origin_flag}"',
             "        start_time: 1s",
+            "        expected_final_state: running",
+            "        environment:",
+            '          QUIC_GO_DISABLE_ECN: "1"',
+            '          QUIC_GO_DISABLE_GSO: "1"',
         ]
 
     Path(args.out).write_text("\n".join(lines) + "\n")
