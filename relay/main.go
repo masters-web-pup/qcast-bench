@@ -27,9 +27,10 @@ const (
 	ParityShards = 4
 	TotalShards  = DataShards + ParityShards
 	RMaxRoots    = 2
+	MsgChunk     = 1
+	MsgPullReq   = 2
 )
 
-// shadowConn hides *net.UDPConn from quic-go so it skips unsupported IP_MTU_DISCOVER (DF) syscalls in Shadow.
 type shadowConn struct{ net.PacketConn }
 
 type ChunkFrame struct {
@@ -48,7 +49,11 @@ type RelayNode struct {
 	verifiedRoots map[[32]byte]bool
 	rootCount     map[uint64]int
 	chunks        map[[32]byte]map[uint8][]byte
+	sendNs        map[[32]byte]int64
+	slotOf        map[[32]byte]uint64
+	aggOf         map[[32]byte]uint32
 	decoded       map[[32]byte]bool
+	repairArmed   map[[32]byte]bool
 	peers         []quic.Connection
 	rs            reedsolomon.Encoder
 }
@@ -63,7 +68,11 @@ func NewRelayNode(id uint32) *RelayNode {
 		verifiedRoots: make(map[[32]byte]bool),
 		rootCount:     make(map[uint64]int),
 		chunks:        make(map[[32]byte]map[uint8][]byte),
+		sendNs:        make(map[[32]byte]int64),
+		slotOf:        make(map[[32]byte]uint64),
+		aggOf:         make(map[[32]byte]uint32),
 		decoded:       make(map[[32]byte]bool),
+		repairArmed:   make(map[[32]byte]bool),
 		rs:            enc,
 	}
 }
@@ -94,6 +103,60 @@ func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Conn
 	return out
 }
 
+func (n *RelayNode) armRepairTimer(rootID [32]byte) {
+	go func() {
+		for attempt := 0; attempt < 4; attempt++ {
+			time.Sleep(150 * time.Millisecond)
+			n.mu.Lock()
+			if n.decoded[rootID] {
+				n.mu.Unlock()
+				return
+			}
+			var haveMask uint32
+			for idx := range n.chunks[rootID] {
+				haveMask |= (1 << idx)
+			}
+			peersCopy := append([]quic.Connection(nil), n.peers...)
+			n.mu.Unlock()
+
+			for _, p := range peersCopy {
+				go sendPullReq(p, rootID, haveMask)
+			}
+		}
+	}()
+}
+
+func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMask uint32) {
+	n.mu.Lock()
+	cmap := n.chunks[rootID]
+	if cmap == nil {
+		n.mu.Unlock()
+		return
+	}
+	var toSend []ChunkFrame
+	for idx, data := range cmap {
+		if (haveMask & (1 << idx)) == 0 {
+			toSend = append(toSend, ChunkFrame{
+				RootID:   rootID,
+				Slot:     n.slotOf[rootID],
+				AggID:    n.aggOf[rootID],
+				ChunkIdx: idx,
+				Height:   0,
+				SendNs:   n.sendNs[rootID],
+				Payload:  data,
+			})
+			if len(toSend) >= DataShards {
+				break
+			}
+		}
+	}
+	n.mu.Unlock()
+
+	for _, f := range toSend {
+		go sendChunk(conn, f)
+	}
+}
+
 func (n *RelayNode) handleChunk(f ChunkFrame) {
 	_ = n.verifyMerkle(f.Payload)
 
@@ -106,6 +169,13 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 		}
 		n.verifiedRoots[f.RootID] = true
 		n.rootCount[key]++
+		n.sendNs[f.RootID] = f.SendNs
+		n.slotOf[f.RootID] = f.Slot
+		n.aggOf[f.RootID] = f.AggID
+	}
+	if !n.repairArmed[f.RootID] {
+		n.repairArmed[f.RootID] = true
+		n.armRepairTimer(f.RootID)
 	}
 	if n.chunks[f.RootID] == nil {
 		n.chunks[f.RootID] = make(map[uint8][]byte)
@@ -147,16 +217,30 @@ func sendChunk(conn quic.Connection, f ChunkFrame) {
 		return
 	}
 	defer stream.Close()
-	hdr := make([]byte, 58)
-	copy(hdr[0:32], f.RootID[:])
-	binary.BigEndian.PutUint64(hdr[32:40], f.Slot)
-	binary.BigEndian.PutUint32(hdr[40:44], f.AggID)
-	hdr[44] = f.ChunkIdx
-	hdr[45] = f.Height
-	binary.BigEndian.PutUint64(hdr[46:54], uint64(f.SendNs))
-	binary.BigEndian.PutUint32(hdr[54:58], uint32(len(f.Payload)))
+	hdr := make([]byte, 59)
+	hdr[0] = MsgChunk
+	copy(hdr[1:33], f.RootID[:])
+	binary.BigEndian.PutUint64(hdr[33:41], f.Slot)
+	binary.BigEndian.PutUint32(hdr[41:45], f.AggID)
+	hdr[45] = f.ChunkIdx
+	hdr[46] = f.Height
+	binary.BigEndian.PutUint64(hdr[47:55], uint64(f.SendNs))
+	binary.BigEndian.PutUint32(hdr[55:59], uint32(len(f.Payload)))
 	_, _ = stream.Write(hdr)
 	_, _ = stream.Write(f.Payload)
+}
+
+func sendPullReq(conn quic.Connection, rootID [32]byte, haveMask uint32) {
+	stream, err := conn.OpenUniStreamSync(context.Background())
+	if err != nil {
+		return
+	}
+	defer stream.Close()
+	buf := make([]byte, 37)
+	buf[0] = MsgPullReq
+	copy(buf[1:33], rootID[:])
+	binary.BigEndian.PutUint32(buf[33:37], haveMask)
+	_, _ = stream.Write(buf)
 }
 
 func generateSelfSignedTLS() *tls.Config {
@@ -206,23 +290,38 @@ func main() {
 					if err != nil {
 						return
 					}
-					hdr := make([]byte, 58)
-					if _, err := io.ReadFull(s, hdr); err != nil {
+					tbuf := make([]byte, 1)
+					if _, err := io.ReadFull(s, tbuf); err != nil {
 						continue
 					}
-					var f ChunkFrame
-					copy(f.RootID[:], hdr[0:32])
-					f.Slot = binary.BigEndian.Uint64(hdr[32:40])
-					f.AggID = binary.BigEndian.Uint32(hdr[40:44])
-					f.ChunkIdx = hdr[44]
-					f.Height = hdr[45]
-					f.SendNs = int64(binary.BigEndian.Uint64(hdr[46:54]))
-					plen := binary.BigEndian.Uint32(hdr[54:58])
-					f.Payload = make([]byte, plen)
-					if _, err := io.ReadFull(s, f.Payload); err != nil {
-						continue
+					if tbuf[0] == MsgChunk {
+						hdr := make([]byte, 58)
+						if _, err := io.ReadFull(s, hdr); err != nil {
+							continue
+						}
+						var f ChunkFrame
+						copy(f.RootID[:], hdr[0:32])
+						f.Slot = binary.BigEndian.Uint64(hdr[32:40])
+						f.AggID = binary.BigEndian.Uint32(hdr[40:44])
+						f.ChunkIdx = hdr[44]
+						f.Height = hdr[45]
+						f.SendNs = int64(binary.BigEndian.Uint64(hdr[46:54]))
+						plen := binary.BigEndian.Uint32(hdr[54:58])
+						f.Payload = make([]byte, plen)
+						if _, err := io.ReadFull(s, f.Payload); err != nil {
+							continue
+						}
+						node.handleChunk(f)
+					} else if tbuf[0] == MsgPullReq {
+						req := make([]byte, 36)
+						if _, err := io.ReadFull(s, req); err != nil {
+							continue
+						}
+						var rootID [32]byte
+						copy(rootID[:], req[0:32])
+						haveMask := binary.BigEndian.Uint32(req[32:36])
+						node.handlePullReq(c, rootID, haveMask)
 					}
-					node.handleChunk(f)
 				}
 			}(conn)
 		}
@@ -258,6 +357,18 @@ func main() {
 		var rootID [32]byte
 		_, _ = rand.Read(rootID[:])
 		sendNs := time.Now().UnixNano()
+
+		node.mu.Lock()
+		node.verifiedRoots[rootID] = true
+		node.sendNs[rootID] = sendNs
+		node.slotOf[rootID] = 1
+		node.aggOf[rootID] = 1
+		node.chunks[rootID] = make(map[uint8][]byte)
+		for j := 0; j < TotalShards; j++ {
+			node.chunks[rootID][uint8(j)] = shards[j]
+		}
+		node.decoded[rootID] = true
+		node.mu.Unlock()
 
 		for j := 0; j < TotalShards; j++ {
 			f := ChunkFrame{
