@@ -41,10 +41,10 @@ def gen_certs(cert_dir: str):
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def run_handshake(ticket_file: str | None) -> float:
+def run_quic_handshake(ticket_file: str | None) -> float:
     cmd = [
         "ip", "netns", "exec", "ns_cli",
-        OPENSSL, "s_client", "-connect", f"10.0.0.1:{PORT}",
+        OPENSSL, "s_client", "-quic", "-connect", f"10.0.0.1:{PORT}",
         "-groups", "X25519MLKEM768", "-alpn", "qcast", "-ign_eof"
     ]
     saving_ticket = bool(ticket_file and not os.path.exists(ticket_file))
@@ -55,19 +55,20 @@ def run_handshake(ticket_file: str | None) -> float:
 
     t0 = time.perf_counter()
     res = subprocess.run(
-        cmd, input=b"GET / HTTP/1.0\r\n\r\n",
+        cmd, input=b"HI\n",
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=10
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if res.returncode != 0:
         err = res.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"s_client failed ({res.returncode}): {err}")
+        raise RuntimeError(f"s_client -quic failed ({res.returncode}): {err}")
     return elapsed_ms
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--server", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--cert-dir", default="/tmp/test_certs")
     args = parser.parse_args()
@@ -84,23 +85,21 @@ def main():
 
         srv = subprocess.Popen([
             "ip", "netns", "exec", "ns_srv",
-            OPENSSL, "s_server", "-accept", str(PORT),
-            "-cert", crt, "-key", key,
-            "-groups", "X25519MLKEM768", "-alpn", "qcast", "-www"
+            args.server, str(PORT), crt, key
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.5)
+        time.sleep(0.4)
 
         try:
             if use_ticket:
                 set_netem(0.0, 50)
-                run_handshake(ticket)
+                run_quic_handshake(ticket)
 
             for loss in LOSS_RATES:
                 set_netem(loss, 50)
                 samples = []
                 for _ in range(TRIALS):
                     try:
-                        samples.append(run_handshake(ticket))
+                        samples.append(run_quic_handshake(ticket))
                     except (subprocess.SubprocessError, RuntimeError):
                         continue
                 samples.sort()
@@ -123,13 +122,13 @@ def main():
             srv.wait()
 
     if not rows:
-        raise SystemExit("No handshake rows collected.")
+        raise SystemExit("No QUIC handshake rows collected.")
 
     with open(args.out, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=rows[0].keys())
         w.writeheader()
         w.writerows(rows)
-    print(f"Wrote {len(rows)} rows to {args.out}")
+    print(f"Wrote {len(rows)} real QUIC rows to {args.out}")
 
 
 if __name__ == "__main__":
