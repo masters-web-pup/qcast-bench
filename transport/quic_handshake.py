@@ -6,7 +6,7 @@ import time
 
 OPENSSL = os.environ.get("OPENSSL_BIN", "/opt/openssl-3.5/bin/openssl")
 LOSS_RATES = [0.0, 1.0, 2.0, 5.0]
-TRIALS = 50
+TRIALS = 20
 PORT = 4433
 
 PROFILES = [
@@ -57,7 +57,7 @@ def run_quic_handshake(ticket_file: str | None) -> float:
     res = subprocess.run(
         cmd, input=b"HI\n",
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=10
+        timeout=3
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if res.returncode != 0:
@@ -92,22 +92,32 @@ def main():
         try:
             if use_ticket:
                 set_netem(0.0, 50)
-                run_quic_handshake(ticket)
+                try:
+                    run_quic_handshake(ticket)
+                except (subprocess.SubprocessError, RuntimeError) as e:
+                    print(f"[WARN] Ticket prime failed for {name}: {e}", flush=True)
+                    continue
 
             for loss in LOSS_RATES:
                 set_netem(loss, 50)
                 samples = []
+                consec_fails = 0
                 for _ in range(TRIALS):
                     try:
                         samples.append(run_quic_handshake(ticket))
-                    except (subprocess.SubprocessError, RuntimeError):
-                        continue
+                        consec_fails = 0
+                    except (subprocess.SubprocessError, RuntimeError) as e:
+                        consec_fails += 1
+                        if consec_fails >= 3:
+                            print(f"[WARN] Aborting {name} @ {loss}% loss after 3 consecutive fails: {e}", flush=True)
+                            break
                 samples.sort()
                 if not samples:
                     continue
                 p50 = samples[len(samples) // 2]
                 p95 = samples[int(len(samples) * 0.95)]
                 mean = sum(samples) / len(samples)
+                print(f"{name} loss={loss}% ok={len(samples)} p50={p50:.2f}ms p95={p95:.2f}ms", flush=True)
                 rows.append({
                     "profile": name,
                     "alg": alg,
@@ -128,7 +138,7 @@ def main():
         w = csv.DictWriter(f, fieldnames=rows[0].keys())
         w.writeheader()
         w.writerows(rows)
-    print(f"Wrote {len(rows)} real QUIC rows to {args.out}")
+    print(f"Wrote {len(rows)} real QUIC rows to {args.out}", flush=True)
 
 
 if __name__ == "__main__":
