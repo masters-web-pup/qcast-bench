@@ -15,11 +15,6 @@ static double now_ms(void) {
     return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
-static int cmp_dbl(const void *a, const void *b) {
-    double da = *(const double *)a, db = *(const double *)b;
-    return (da > db) - (da < db);
-}
-
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "Usage: %s <ip> <port> <trials> <resume 0|1>\n", argv[0]);
@@ -44,11 +39,8 @@ int main(int argc, char **argv) {
     inet_pton(AF_INET, ip, &addr.sin_addr);
 
     SSL_SESSION *saved_sess = NULL;
-    double *samples = calloc((size_t)trials, sizeof(double));
-    int ok = 0;
-
-    // Warm-up once to obtain session ticket / NEW_TOKEN if resuming
     int start_i = use_resume ? -1 : 0;
+    int ok = 0;
 
     for (int i = start_i; i < trials; i++) {
         int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -71,7 +63,6 @@ int main(int argc, char **argv) {
         double elapsed = now_ms() - t0;
 
         if (ret == 1) {
-            // Trigger 1-byte exchange so server sends NewSessionTicket on warm-up
             if (i < 0) {
                 size_t nw = 0, nr = 0;
                 char buf[16];
@@ -79,7 +70,8 @@ int main(int argc, char **argv) {
                 SSL_read_ex(ssl, buf, sizeof(buf), &nr);
                 saved_sess = SSL_get1_session(ssl);
             } else {
-                samples[ok++] = elapsed;
+                printf("SAMPLE %.3f\n", elapsed);
+                ok++;
             }
         }
 
@@ -88,20 +80,7 @@ int main(int argc, char **argv) {
         close(fd);
     }
 
-    if (ok == 0) {
-        fprintf(stderr, "0 successful handshakes\n");
-        return 1;
-    }
-
-    qsort(samples, (size_t)ok, sizeof(double), cmp_dbl);
-    double sum = 0.0;
-    for (int i = 0; i < ok; i++) sum += samples[i];
-    double p50 = samples[ok / 2];
-    double p95 = samples[(int)(ok * 0.95) < ok ? (int)(ok * 0.95) : ok - 1];
-    printf("ok=%d p50=%.2f mean=%.2f p95=%.2f\n", ok, p50, sum / ok, p95);
-
     if (saved_sess) SSL_SESSION_free(saved_sess);
-    free(samples);
     SSL_CTX_free(ctx);
-    return 0;
+    return ok > 0 ? 0 : 1;
 }
