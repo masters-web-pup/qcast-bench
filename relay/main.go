@@ -83,7 +83,7 @@ func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Conn
 		return nil
 	}
 	start := int(chunkIdx) % len(n.peers)
-	fanout := 2
+	fanout := 4
 	if fanout > len(n.peers) {
 		fanout = len(n.peers)
 	}
