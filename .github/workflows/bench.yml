@@ -1,0 +1,86 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build OpenSSL 3.5.0
+        run: |
+          sudo apt-get update && sudo apt-get install -y build-essential perl iproute2
+          curl -sL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz | tar xz
+          cd openssl-3.5.0
+          ./Configure --prefix=/opt/openssl-3.5 --openssldir=/opt/openssl-3.5
+          make -j$(nproc)
+          sudo make install_sw
+          echo "/opt/openssl-3.5/lib64" | sudo tee /etc/ld.so.conf.d/openssl-3.5.conf
+          sudo ldconfig
+
+      - name: Run ML-DSA speed test
+        run: |
+          mkdir -p results
+          lscpu > results/cpu_info.txt
+          /opt/openssl-3.5/bin/openssl speed -seconds 3 mldsa44 mldsa65 | tee results/mldsa_speed.txt
+
+      - name: Run handshake sweep over netem
+        run: |
+          chmod +x transport/netns.sh
+          sudo transport/netns.sh init
+          sudo OPENSSL_BIN=/opt/openssl-3.5/bin/openssl python3 transport/quic_handshake.py --out results/pq_handshakes.csv
+          sudo transport/netns.sh clean
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-results
+          path: results/
+
+  relay:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Install Shadow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake findutils libc-dbg libglib2.0-0 libglib2.0-dev make \
+            netbase python3 python3-networkx xz-utils util-linux gcc g++ \
+            pkg-config libclang-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          export PATH="$HOME/.cargo/bin:$PATH"
+          git clone --depth 1 --branch v3.2.0 https://github.com/shadow/shadow.git /tmp/shadow
+          cd /tmp/shadow
+          ./setup build --clean --test --jobs $(nproc)
+          ./setup install
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Build relay binary
+        working-directory: relay
+        run: |
+          go mod tidy
+          go build -o qcast-relay main.go
+
+      - name: Run 100-node Shadow test
+        working-directory: relay
+        run: |
+          pip install numpy
+          mkdir -p ../results
+          python3 gen_topo.py --nodes 100 --bin ./qcast-relay --out shadow.yaml
+          shadow --progress true --parallelism 4 shadow.yaml
+          python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_100node.csv
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-results
+          path: results/
