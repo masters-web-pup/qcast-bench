@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 
@@ -50,6 +51,9 @@ int main(int argc, char **argv) {
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
@@ -76,7 +80,7 @@ int main(int argc, char **argv) {
             SSL_write_ex(conn, "OK\n", 3, &nwritten);
             SSL_stream_conclude(conn, 0);
         }
-        SSL_shutdown(conn);
+        SSL_shutdown_ex(conn, SSL_SHUTDOWN_FLAG_RAPID, NULL, 0);
         SSL_free(conn);
     }
 
