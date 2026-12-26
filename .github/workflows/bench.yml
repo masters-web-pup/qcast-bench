@@ -18,7 +18,7 @@ jobs:
           cd openssl-3.5.0
           ./Configure --prefix=/opt/openssl-3.5 --openssldir=/opt/openssl-3.5
           make -j$(nproc)
-          sudo make install_sw
+          sudo make install
           echo "/opt/openssl-3.5/lib64" | sudo tee /etc/ld.so.conf.d/openssl-3.5.conf
           sudo ldconfig
 
@@ -26,7 +26,8 @@ jobs:
         run: |
           mkdir -p results
           lscpu > results/cpu_info.txt
-          /opt/openssl-3.5/bin/openssl speed -seconds 3 ML-DSA-44 ML-DSA-65 | tee results/mldsa_speed.txt
+          gcc -O3 transport/bench_mldsa.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lcrypto -o bench_mldsa
+          ./bench_mldsa | tee results/mldsa_speed.txt
 
       - name: Run handshake sweep over netem
         run: |
