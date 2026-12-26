@@ -78,7 +78,7 @@ jobs:
           pip install numpy
           mkdir -p ../results
           python3 gen_topo.py --nodes 100 --bin ./qcast-relay --out shadow.yaml
-          shadow --progress true --parallelism 4 shadow.yaml
+          shadow --progress true --parallelism 4 shadow.yaml || (cat shadow.data/hosts/node0/qcast-relay.*.stderr; exit 1)
           python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_100node.csv
 
       - uses: actions/upload-artifact@v4
