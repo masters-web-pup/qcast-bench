@@ -33,11 +33,11 @@ jobs:
       - name: Run real QUIC handshake sweep over netem
         run: |
           gcc -O3 transport/quic_server.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_server
+          gcc -O3 transport/quic_client.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_client
           chmod +x transport/netns.sh
           sudo transport/netns.sh init
-          sudo OPENSSL_BIN=/opt/openssl-3.5/bin/openssl python3 transport/quic_handshake.py --server ./quic_server --out results/pq_handshakes.csv
+          sudo OPENSSL_BIN=/opt/openssl-3.5/bin/openssl python3 transport/quic_handshake.py --server ./quic_server --client ./quic_client --out results/pq_handshakes.csv
           sudo transport/netns.sh clean
-
       - uses: actions/upload-artifact@v4
         with:
           name: transport-results
