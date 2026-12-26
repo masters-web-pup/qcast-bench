@@ -45,7 +45,7 @@ def run_handshake(ticket_file: str | None) -> float:
     cmd = [
         "ip", "netns", "exec", "ns_cli",
         OPENSSL, "s_client", "-connect", f"10.0.0.1:{PORT}",
-        "-groups", "X25519MLKEM768", "-alpn", "qcast"
+        "-groups", "X25519MLKEM768", "-alpn", "qcast", "-ign_eof"
     ]
     saving_ticket = bool(ticket_file and not os.path.exists(ticket_file))
     if ticket_file and os.path.exists(ticket_file):
@@ -55,7 +55,7 @@ def run_handshake(ticket_file: str | None) -> float:
 
     t0 = time.perf_counter()
     res = subprocess.run(
-        cmd, input=b"Q\n",
+        cmd, input=b"GET / HTTP/1.0\r\n\r\n",
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=10
     )
@@ -86,18 +86,14 @@ def main():
             "ip", "netns", "exec", "ns_srv",
             OPENSSL, "s_server", "-accept", str(PORT),
             "-cert", crt, "-key", key,
-            "-groups", "X25519MLKEM768", "-alpn", "qcast"
+            "-groups", "X25519MLKEM768", "-alpn", "qcast", "-www"
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(0.5)
 
         try:
             if use_ticket:
                 set_netem(0.0, 50)
-                try:
-                    run_handshake(ticket)
-                except RuntimeError as e:
-                    print(f"[WARN] Ticket prime failed for {name}: {e}")
-                    continue
+                run_handshake(ticket)
 
             for loss in LOSS_RATES:
                 set_netem(loss, 50)
@@ -125,6 +121,9 @@ def main():
         finally:
             srv.terminate()
             srv.wait()
+
+    if not rows:
+        raise SystemExit("No handshake rows collected.")
 
     with open(args.out, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=rows[0].keys())
