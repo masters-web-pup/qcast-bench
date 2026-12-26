@@ -77,6 +77,12 @@ func NewRelayNode(id uint32) *RelayNode {
 	}
 }
 
+func (n *RelayNode) addPeer(conn quic.Connection) {
+	n.mu.Lock()
+	n.peers = append(n.peers, conn)
+	n.mu.Unlock()
+}
+
 func (n *RelayNode) verifyMerkle(payload []byte) [32]byte {
 	h := sha3.NewLegacyKeccak256()
 	h.Write(payload)
@@ -105,7 +111,7 @@ func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Conn
 
 func (n *RelayNode) armRepairTimer(rootID [32]byte) {
 	go func() {
-		for attempt := 0; attempt < 4; attempt++ {
+		for attempt := 0; attempt < 6; attempt++ {
 			time.Sleep(150 * time.Millisecond)
 			n.mu.Lock()
 			if n.decoded[rootID] {
@@ -211,6 +217,47 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 	}
 }
 
+func (n *RelayNode) serveConn(c quic.Connection) {
+	for {
+		s, err := c.AcceptUniStream(context.Background())
+		if err != nil {
+			return
+		}
+		tbuf := make([]byte, 1)
+		if _, err := io.ReadFull(s, tbuf); err != nil {
+			continue
+		}
+		if tbuf[0] == MsgChunk {
+			hdr := make([]byte, 58)
+			if _, err := io.ReadFull(s, hdr); err != nil {
+				continue
+			}
+			var f ChunkFrame
+			copy(f.RootID[:], hdr[0:32])
+			f.Slot = binary.BigEndian.Uint64(hdr[32:40])
+			f.AggID = binary.BigEndian.Uint32(hdr[40:44])
+			f.ChunkIdx = hdr[44]
+			f.Height = hdr[45]
+			f.SendNs = int64(binary.BigEndian.Uint64(hdr[46:54]))
+			plen := binary.BigEndian.Uint32(hdr[54:58])
+			f.Payload = make([]byte, plen)
+			if _, err := io.ReadFull(s, f.Payload); err != nil {
+				continue
+			}
+			n.handleChunk(f)
+		} else if tbuf[0] == MsgPullReq {
+			req := make([]byte, 36)
+			if _, err := io.ReadFull(s, req); err != nil {
+				continue
+			}
+			var rootID [32]byte
+			copy(rootID[:], req[0:32])
+			haveMask := binary.BigEndian.Uint32(req[32:36])
+			n.handlePullReq(c, rootID, haveMask)
+		}
+	}
+}
+
 func sendChunk(conn quic.Connection, f ChunkFrame) {
 	stream, err := conn.OpenUniStreamSync(context.Background())
 	if err != nil {
@@ -284,46 +331,8 @@ func main() {
 			if err != nil {
 				continue
 			}
-			go func(c quic.Connection) {
-				for {
-					s, err := c.AcceptUniStream(context.Background())
-					if err != nil {
-						return
-					}
-					tbuf := make([]byte, 1)
-					if _, err := io.ReadFull(s, tbuf); err != nil {
-						continue
-					}
-					if tbuf[0] == MsgChunk {
-						hdr := make([]byte, 58)
-						if _, err := io.ReadFull(s, hdr); err != nil {
-							continue
-						}
-						var f ChunkFrame
-						copy(f.RootID[:], hdr[0:32])
-						f.Slot = binary.BigEndian.Uint64(hdr[32:40])
-						f.AggID = binary.BigEndian.Uint32(hdr[40:44])
-						f.ChunkIdx = hdr[44]
-						f.Height = hdr[45]
-						f.SendNs = int64(binary.BigEndian.Uint64(hdr[46:54]))
-						plen := binary.BigEndian.Uint32(hdr[54:58])
-						f.Payload = make([]byte, plen)
-						if _, err := io.ReadFull(s, f.Payload); err != nil {
-							continue
-						}
-						node.handleChunk(f)
-					} else if tbuf[0] == MsgPullReq {
-						req := make([]byte, 36)
-						if _, err := io.ReadFull(s, req); err != nil {
-							continue
-						}
-						var rootID [32]byte
-						copy(rootID[:], req[0:32])
-						haveMask := binary.BigEndian.Uint32(req[32:36])
-						node.handlePullReq(c, rootID, haveMask)
-					}
-				}
-			}(conn)
+			node.addPeer(conn)
+			go node.serveConn(conn)
 		}
 	}()
 
@@ -340,9 +349,8 @@ func main() {
 			}
 			conn, err := tr.Dial(context.Background(), raddr, tlsCfg, qCfg)
 			if err == nil {
-				node.mu.Lock()
-				node.peers = append(node.peers, conn)
-				node.mu.Unlock()
+				node.addPeer(conn)
+				go node.serveConn(conn)
 			}
 		}
 	}
@@ -376,11 +384,11 @@ func main() {
 				Slot:     1,
 				AggID:    1,
 				ChunkIdx: uint8(j),
-				Height:   4,
+				Height:   6,
 				SendNs:   sendNs,
 				Payload:  shards[j],
 			}
-			for _, peer := range node.selectTreeChildren(uint8(j), 4) {
+			for _, peer := range node.selectTreeChildren(uint8(j), 6) {
 				go sendChunk(peer, f)
 			}
 		}
