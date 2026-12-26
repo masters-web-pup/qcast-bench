@@ -1,20 +1,21 @@
 import argparse
 import csv
 import os
+import re
 import subprocess
 import time
 
 OPENSSL = os.environ.get("OPENSSL_BIN", "/opt/openssl-3.5/bin/openssl")
 LOSS_RATES = [0.0, 1.0, 2.0, 5.0]
-TRIALS = 20
+TRIALS = 30
 PORT = 4433
 
 PROFILES = [
-    ("Ed25519_Cold",       "ed25519", False),
-    ("ML-DSA-44_Cold",     "mldsa44", False),
-    ("ML-DSA-44_NewToken", "mldsa44", True),
-    ("ML-DSA-65_Cold",     "mldsa65", False),
-    ("ML-DSA-65_NewToken", "mldsa65", True),
+    ("Ed25519_Cold",       "ed25519", 0),
+    ("ML-DSA-44_Cold",     "mldsa44", 0),
+    ("ML-DSA-44_NewToken", "mldsa44", 1),
+    ("ML-DSA-65_Cold",     "mldsa65", 0),
+    ("ML-DSA-65_NewToken", "mldsa65", 1),
 ]
 
 
@@ -41,91 +42,49 @@ def gen_certs(cert_dir: str):
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def run_quic_handshake(ticket_file: str | None) -> float:
-    cmd = [
-        "ip", "netns", "exec", "ns_cli",
-        OPENSSL, "s_client", "-quic", "-connect", f"10.0.0.1:{PORT}",
-        "-groups", "X25519MLKEM768", "-alpn", "qcast", "-ign_eof"
-    ]
-    saving_ticket = bool(ticket_file and not os.path.exists(ticket_file))
-    if ticket_file and os.path.exists(ticket_file):
-        cmd += ["-sess_in", ticket_file]
-    elif saving_ticket:
-        cmd += ["-sess_out", ticket_file]
-
-    t0 = time.perf_counter()
-    res = subprocess.run(
-        cmd, input=b"HI\n",
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=3
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if res.returncode != 0:
-        err = res.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"s_client -quic failed ({res.returncode}): {err}")
-    return elapsed_ms
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", required=True)
+    parser.add_argument("--client", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--cert-dir", default="/tmp/test_certs")
     args = parser.parse_args()
 
     gen_certs(args.cert_dir)
     rows = []
+    pat = re.compile(r"ok=(\d+)\s+p50=([\d\.]+)\s+mean=([\d\.]+)\s+p95=([\d\.]+)")
 
-    for name, alg, use_ticket in PROFILES:
+    for name, alg, resume in PROFILES:
         key = os.path.join(args.cert_dir, f"{alg}.key")
         crt = os.path.join(args.cert_dir, f"{alg}.crt")
-        ticket = os.path.join(args.cert_dir, f"{alg}.sess") if use_ticket else None
-        if ticket and os.path.exists(ticket):
-            os.remove(ticket)
 
         srv = subprocess.Popen([
             "ip", "netns", "exec", "ns_srv",
             args.server, str(PORT), crt, key
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.4)
+        time.sleep(0.3)
 
         try:
-            if use_ticket:
-                set_netem(0.0, 50)
-                try:
-                    run_quic_handshake(ticket)
-                except (subprocess.SubprocessError, RuntimeError) as e:
-                    print(f"[WARN] Ticket prime failed for {name}: {e}", flush=True)
-                    continue
-
             for loss in LOSS_RATES:
                 set_netem(loss, 50)
-                samples = []
-                consec_fails = 0
-                for _ in range(TRIALS):
-                    try:
-                        samples.append(run_quic_handshake(ticket))
-                        consec_fails = 0
-                    except (subprocess.SubprocessError, RuntimeError) as e:
-                        consec_fails += 1
-                        if consec_fails >= 3:
-                            print(f"[WARN] Aborting {name} @ {loss}% loss after 3 consecutive fails: {e}", flush=True)
-                            break
-                samples.sort()
-                if not samples:
+                res = subprocess.run([
+                    "ip", "netns", "exec", "ns_cli",
+                    args.client, "10.0.0.1", str(PORT), str(TRIALS), str(resume)
+                ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90)
+                m = pat.search(res.stdout)
+                if not m:
+                    print(f"[WARN] {name} loss={loss}% failed: {res.stderr.strip()}", flush=True)
                     continue
-                p50 = samples[len(samples) // 2]
-                p95 = samples[int(len(samples) * 0.95)]
-                mean = sum(samples) / len(samples)
-                print(f"{name} loss={loss}% ok={len(samples)} p50={p50:.2f}ms p95={p95:.2f}ms", flush=True)
+                ok, p50, mean, p95 = int(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+                print(f"{name} loss={loss}% ok={ok} p50={p50:.2f}ms p95={p95:.2f}ms", flush=True)
                 rows.append({
                     "profile": name,
                     "alg": alg,
                     "loss_pct": loss,
-                    "trials_ok": len(samples),
-                    "p50_ms": round(p50, 2),
-                    "mean_ms": round(mean, 2),
-                    "p95_ms": round(p95, 2),
+                    "trials_ok": ok,
+                    "p50_ms": p50,
+                    "mean_ms": mean,
+                    "p95_ms": p95,
                 })
         finally:
             srv.terminate()
