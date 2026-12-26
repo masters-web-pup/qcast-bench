@@ -48,17 +48,28 @@ def run_handshake(ticket_file: str | None) -> float:
         "-groups", "X25519MLKEM768", "-alpn", "qcast",
         "-brief"
     ]
+    saving_ticket = bool(ticket_file and not os.path.exists(ticket_file))
     if ticket_file and os.path.exists(ticket_file):
         cmd += ["-sess_in", ticket_file]
-    elif ticket_file:
+    elif saving_ticket:
         cmd += ["-sess_out", ticket_file]
 
     t0 = time.perf_counter()
-    subprocess.run(
-        cmd, input=b"Q\n",
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        check=True, timeout=10
-    )
+    if saving_ticket:
+        p = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        time.sleep(0.35)
+        p.communicate(input=b"Q\n", timeout=10)
+        if p.returncode != 0:
+            raise subprocess.CalledProcessError(p.returncode, cmd)
+    else:
+        subprocess.run(
+            cmd, input=b"Q\n",
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, timeout=10
+        )
     return (time.perf_counter() - t0) * 1000.0
 
 
