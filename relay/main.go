@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,9 @@ const (
 	TotalShards  = DataShards + ParityShards
 	RMaxRoots    = 2
 )
+
+// shadowConn hides *net.UDPConn from quic-go so it skips unsupported IP_MTU_DISCOVER (DF) syscalls in Shadow.
+type shadowConn struct{ net.PacketConn }
 
 type ChunkFrame struct {
 	RootID   [32]byte
@@ -175,7 +179,17 @@ func main() {
 
 	node := NewRelayNode(uint32(*id))
 	tlsCfg := generateSelfSignedTLS()
-	listener, err := quic.ListenAddr(*listen, tlsCfg, &quic.Config{MaxIdleTimeout: 60 * time.Second})
+	qCfg := &quic.Config{
+		MaxIdleTimeout:          60 * time.Second,
+		DisablePathMTUDiscovery: true,
+	}
+
+	rawConn, err := net.ListenPacket("udp4", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tr := &quic.Transport{Conn: shadowConn{rawConn}}
+	listener, err := tr.Listen(tlsCfg, qCfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -221,7 +235,11 @@ func main() {
 			if addr == "" {
 				continue
 			}
-			conn, err := quic.DialAddr(context.Background(), addr, tlsCfg, &quic.Config{MaxIdleTimeout: 60 * time.Second})
+			raddr, err := net.ResolveUDPAddr("udp4", addr)
+			if err != nil {
+				continue
+			}
+			conn, err := tr.Dial(context.Background(), raddr, tlsCfg, qCfg)
 			if err == nil {
 				node.mu.Lock()
 				node.peers = append(node.peers, conn)
