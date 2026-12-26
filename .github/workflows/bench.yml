@@ -8,13 +8,13 @@ on:
 jobs:
   transport:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - name: Build OpenSSL 3.5.0
         run: |
-          sudo apt-get update && sudo apt-get install -y build-essential perl iproute2
+          sudo apt-get update && sudo apt-get install -y build-essential perl iproute2 tcpdump python3-numpy
           curl -sL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz | tar xz
           cd openssl-3.5.0
           ./Configure --prefix=/opt/openssl-3.5 --openssldir=/opt/openssl-3.5
@@ -30,22 +30,23 @@ jobs:
           gcc -O3 transport/bench_mldsa.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lcrypto -o bench_mldsa
           ./bench_mldsa | tee results/mldsa_speed.txt
 
-      - name: Run real QUIC handshake sweep over netem
+      - name: Run real QUIC handshake sweep (n=300 + pcap)
         run: |
           gcc -O3 transport/quic_server.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_server
           gcc -O3 transport/quic_client.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_client
           chmod +x transport/netns.sh
           sudo transport/netns.sh init
-          sudo OPENSSL_BIN=/opt/openssl-3.5/bin/openssl python3 transport/quic_handshake.py --server ./quic_server --client ./quic_client --out results/pq_handshakes.csv
+          sudo OPENSSL_BIN=/opt/openssl-3.5/bin/openssl python3 transport/quic_handshake.py --server ./quic_server --client ./quic_client --out results/pq_handshakes_n300.csv
           sudo transport/netns.sh clean
+
       - uses: actions/upload-artifact@v4
         with:
-          name: transport-results
+          name: transport-results-phase1
           path: results/
 
   relay:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -59,7 +60,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             cmake findutils libc-dbg libglib2.0-0 libglib2.0-dev make \
-            netbase python3 python3-networkx xz-utils util-linux gcc g++ \
+            netbase python3 python3-networkx python3-numpy xz-utils util-linux gcc g++ \
             pkg-config libclang-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -75,16 +76,21 @@ jobs:
           go mod tidy
           go build -o qcast-relay main.go
 
-      - name: Run 100-node Shadow test
+      - name: Run Shadow 100-node suite (Q-Cast vs GossipSub + 15Mbps 8-proof)
         working-directory: relay
         run: |
-          pip install numpy
           mkdir -p ../results
-          python3 gen_topo.py --nodes 100 --bin ./qcast-relay --out shadow.yaml
-          shadow --progress true --parallelism 4 shadow.yaml || (cat shadow.data/hosts/node0/qcast-relay.*.stderr; exit 1)
-          python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_100node.csv
+          for cfg in "qcast 25 1" "gossipsub 25 1" "qcast 15 8"; do
+            set -- $cfg
+            MODE=$1; BW=$2; PROOFS=$3
+            TAG="${MODE}_${BW}mbps_${PROOFS}p"
+            rm -rf shadow.data
+            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode $MODE --home-bw $BW --proofs $PROOFS --out shadow.yaml
+            shadow --progress true --parallelism 4 shadow.yaml
+            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-results
+          name: relay-results-phase1
           path: results/
