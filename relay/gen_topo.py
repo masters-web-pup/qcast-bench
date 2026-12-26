@@ -7,16 +7,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--nodes", type=int, default=100)
     parser.add_argument("--bin", required=True)
+    parser.add_argument("--mode", default="qcast", choices=["qcast", "gossipsub"])
+    parser.add_argument("--home-bw", type=int, default=25)
+    parser.add_argument("--proofs", type=int, default=1)
     parser.add_argument("--out", default="shadow.yaml")
     args = parser.parse_args()
 
     rng = random.Random(42)
     n = args.nodes
-    bws = ["25 Mbit" if rng.random() < 0.80 else "1 Gbit" for _ in range(n)]
+    bws = [f"{args.home_bw} Mbit" if rng.random() < 0.80 else "1 Gbit" for _ in range(n)]
 
+    # Single-node GML graph with self-loop latency "50 ms" = 50 ms one-way (100 ms end-to-end RTT)
     lines = [
         "general:",
-        "  stop_time: 20s",
+        "  stop_time: 22s",
         "  model_unblocked_syscall_latency: true",
         "network:",
         "  graph:",
@@ -55,7 +59,7 @@ def main():
             f'    bandwidth_up: "{bws[i]}"',
             "    processes:",
             f"      - path: {Path(args.bin).resolve()}",
-            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str}{origin_flag}"',
+            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs}{origin_flag}"',
             "        start_time: 1s",
             "        expected_final_state: running",
             "        environment:",
@@ -64,7 +68,7 @@ def main():
         ]
 
     Path(args.out).write_text("\n".join(lines) + "\n")
-    print(f"Generated {args.out} for {n} nodes.")
+    print(f"Generated {args.out} ({args.mode}, {args.home_bw} Mbps, {args.proofs} proofs, {n} nodes).")
 
 
 if __name__ == "__main__":
