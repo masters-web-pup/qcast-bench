@@ -45,8 +45,7 @@ def run_handshake(ticket_file: str | None) -> float:
     cmd = [
         "ip", "netns", "exec", "ns_cli",
         OPENSSL, "s_client", "-connect", f"10.0.0.1:{PORT}",
-        "-groups", "X25519MLKEM768", "-alpn", "qcast",
-        "-brief"
+        "-groups", "X25519MLKEM768", "-alpn", "qcast"
     ]
     saving_ticket = bool(ticket_file and not os.path.exists(ticket_file))
     if ticket_file and os.path.exists(ticket_file):
@@ -55,22 +54,16 @@ def run_handshake(ticket_file: str | None) -> float:
         cmd += ["-sess_out", ticket_file]
 
     t0 = time.perf_counter()
-    if saving_ticket:
-        p = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        time.sleep(0.35)
-        p.communicate(input=b"Q\n", timeout=10)
-        if p.returncode != 0:
-            raise subprocess.CalledProcessError(p.returncode, cmd)
-    else:
-        subprocess.run(
-            cmd, input=b"Q\n",
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            check=True, timeout=10
-        )
-    return (time.perf_counter() - t0) * 1000.0
+    res = subprocess.run(
+        cmd, input=b"Q\n",
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=10
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"s_client failed ({res.returncode}): {err}")
+    return elapsed_ms
 
 
 def main():
@@ -95,12 +88,16 @@ def main():
             "-cert", crt, "-key", key,
             "-groups", "X25519MLKEM768", "-alpn", "qcast"
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.4)
+        time.sleep(0.5)
 
         try:
             if use_ticket:
                 set_netem(0.0, 50)
-                run_handshake(ticket)
+                try:
+                    run_handshake(ticket)
+                except RuntimeError as e:
+                    print(f"[WARN] Ticket prime failed for {name}: {e}")
+                    continue
 
             for loss in LOSS_RATES:
                 set_netem(loss, 50)
@@ -108,7 +105,7 @@ def main():
                 for _ in range(TRIALS):
                     try:
                         samples.append(run_handshake(ticket))
-                    except subprocess.SubprocessError:
+                    except (subprocess.SubprocessError, RuntimeError):
                         continue
                 samples.sort()
                 if not samples:
