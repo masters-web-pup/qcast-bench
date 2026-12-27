@@ -25,11 +25,12 @@ import (
 )
 
 const (
+	ChunkSize        = 16384
 	DataShards       = 16
 	ParityShards     = 4
 	TotalShards      = DataShards + ParityShards
 	RMaxRoots        = 2
-	MaxRepairPerRoot = 16
+	MaxRepairPerRoot = 32
 	MsgChunk         = 1
 	MsgPullReq       = 2
 	MsgFullProof     = 3
@@ -56,6 +57,7 @@ type RelayNode struct {
 	rejectedRoots map[[32]byte]bool
 	rootCount     map[uint64]int
 	chunks        map[[32]byte]map[uint8][]byte
+	maxHFwd       map[[32]byte]map[uint8]int8
 	sendNs        map[[32]byte]int64
 	slotOf        map[[32]byte]uint64
 	aggOf         map[[32]byte]uint32
@@ -82,6 +84,7 @@ func NewRelayNode(id uint32, mode string, isDC bool) *RelayNode {
 		rejectedRoots: make(map[[32]byte]bool),
 		rootCount:     make(map[uint64]int),
 		chunks:        make(map[[32]byte]map[uint8][]byte),
+		maxHFwd:       make(map[[32]byte]map[uint8]int8),
 		sendNs:        make(map[[32]byte]int64),
 		slotOf:        make(map[[32]byte]uint64),
 		aggOf:         make(map[[32]byte]uint32),
@@ -118,8 +121,6 @@ func (n *RelayNode) verifyLeaf(payload []byte) [32]byte {
 	return out
 }
 
-// Tiered fanout: 20% DC nodes fan out f=4 (80 chunks), 80% residential nodes fan out f=1 (20 chunks = 1.25x).
-// Network-wide average = 0.20*80 + 0.80*20 = 32 chunks/node (>20 needed for full RS(20,16) coverage).
 func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Connection {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -127,8 +128,18 @@ func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Conn
 		return nil
 	}
 	fanout := 1
-	if n.IsDC {
-		fanout = 4
+	if n.Mode == "seacast" {
+		if n.IsDC {
+			fanout = 6
+		} else {
+			fanout = 2
+		}
+	} else {
+		if n.IsDC {
+			fanout = 4
+		} else {
+			fanout = 1
+		}
 	}
 	if fanout > len(n.peers) {
 		fanout = len(n.peers)
@@ -160,7 +171,6 @@ func (n *RelayNode) armRepairTimer(rootID [32]byte) {
 			if len(peersCopy) == 0 {
 				continue
 			}
-			// Query at most 2 peers per repair tick (rotating round-robin) to avoid pull-storm amplification.
 			n.pullSent.Add(1)
 			for i := 0; i < 2 && i < len(peersCopy); i++ {
 				p := peersCopy[(attempt*2+i)%len(peersCopy)]
@@ -214,6 +224,10 @@ func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMas
 }
 
 func (n *RelayNode) handleChunk(f ChunkFrame) {
+	// Mandatory chunk-length check prior to root admission / crypto
+	if len(f.Payload) != ChunkSize {
+		return
+	}
 	_ = n.verifyLeaf(f.Payload)
 
 	n.mu.Lock()
@@ -239,17 +253,28 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 	}
 	if n.chunks[f.RootID] == nil {
 		n.chunks[f.RootID] = make(map[uint8][]byte)
+		n.maxHFwd[f.RootID] = make(map[uint8]int8)
 	}
-	if _, dup := n.chunks[f.RootID][f.ChunkIdx]; dup {
-		n.mu.Unlock()
-		return
+
+	isNewChunk := false
+	if _, exists := n.chunks[f.RootID][f.ChunkIdx]; !exists {
+		n.chunks[f.RootID][f.ChunkIdx] = f.Payload
+		isNewChunk = true
 	}
-	n.chunks[f.RootID][f.ChunkIdx] = f.Payload
+
+	// Separate forwarding state (maxHFwd) from data receipt to prevent H=0 blackhole
+	shouldForward := false
+	prevH, seenFwd := n.maxHFwd[f.RootID][f.ChunkIdx]
+	if f.Height > 0 && (!seenFwd || int8(f.Height) > prevH) {
+		n.maxHFwd[f.RootID][f.ChunkIdx] = int8(f.Height)
+		shouldForward = true
+	}
+
 	count := len(n.chunks[f.RootID])
 	alreadyDec := n.decoded[f.RootID]
 	n.mu.Unlock()
 
-	if f.Height > 0 {
+	if shouldForward {
 		next := f
 		next.Height = f.Height - 1
 		for _, peer := range n.selectTreeChildren(f.ChunkIdx, f.Height) {
@@ -257,8 +282,12 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 		}
 	}
 
-	if count == DataShards && !alreadyDec {
+	if isNewChunk && count == DataShards && !alreadyDec {
 		n.mu.Lock()
+		if n.decoded[f.RootID] {
+			n.mu.Unlock()
+			return
+		}
 		n.decoded[f.RootID] = true
 		shards := make([][]byte, TotalShards)
 		for idx, data := range n.chunks[f.RootID] {
@@ -437,7 +466,7 @@ func main() {
 	peersFlag := flag.String("peers", "", "comma-separated peer host:port list")
 	isOrigin := flag.Bool("origin", false, "originate 256 KiB proof broadcast")
 	isDC := flag.Bool("dc", false, "datacenter relay tier (1 Gbps)")
-	mode := flag.String("mode", "qcast", "qcast or gossipsub")
+	mode := flag.String("mode", "qcast", "qcast, gossipsub, or seacast")
 	proofs := flag.Int("proofs", 1, "number of concurrent 256 KiB proofs")
 	flag.Parse()
 
@@ -527,12 +556,22 @@ func main() {
 				node.slotOf[rootID] = 1
 				node.aggOf[rootID] = aggID
 				node.chunks[rootID] = make(map[uint8][]byte)
+				node.maxHFwd[rootID] = make(map[uint8]int8)
 				for j := 0; j < TotalShards; j++ {
 					node.chunks[rootID][uint8(j)] = shards[j]
+					node.maxHFwd[rootID][uint8(j)] = 6
 				}
 				node.decoded[rootID] = true
+				peersCopy := append([]quic.Connection(nil), node.peers...)
 				node.mu.Unlock()
 
+				fan := 4
+				if *mode == "seacast" {
+					fan = 6
+				}
+				if fan > len(peersCopy) {
+					fan = len(peersCopy)
+				}
 				for j := 0; j < TotalShards; j++ {
 					f := ChunkFrame{
 						RootID:   rootID,
@@ -542,14 +581,6 @@ func main() {
 						Height:   6,
 						SendNs:   sendNs,
 						Payload:  shards[j],
-					}
-					// Origin pushes each shard to 4 peers to seed the tiered tree.
-					node.mu.Lock()
-					peersCopy := append([]quic.Connection(nil), node.peers...)
-					node.mu.Unlock()
-					fan := 4
-					if fan > len(peersCopy) {
-						fan = len(peersCopy)
 					}
 					for i := 0; i < fan; i++ {
 						go node.sendChunk(peersCopy[(j+i)%len(peersCopy)], f)
