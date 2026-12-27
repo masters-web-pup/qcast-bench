@@ -15,9 +15,9 @@ def main():
 
     rng = random.Random(42)
     n = args.nodes
-    bws = [f"{args.home_bw} Mbit" if rng.random() < 0.80 else "1 Gbit" for _ in range(n)]
+    is_dc = [i == 0 or rng.random() >= 0.80 for i in range(n)]
+    bws = ["1 Gbit" if dc else f"{args.home_bw} Mbit" for dc in is_dc]
 
-    # Single-node GML graph with self-loop latency "50 ms" = 50 ms one-way (100 ms end-to-end RTT)
     lines = [
         "general:",
         "  stop_time: 22s",
@@ -51,6 +51,7 @@ def main():
                 peers.add(p)
         peer_str = ",".join(f"node{p}:5000" for p in sorted(peers))
         origin_flag = " -origin" if i == 0 else ""
+        dc_flag = " -dc" if is_dc[i] else ""
 
         lines += [
             f"  node{i}:",
@@ -59,7 +60,7 @@ def main():
             f'    bandwidth_up: "{bws[i]}"',
             "    processes:",
             f"      - path: {Path(args.bin).resolve()}",
-            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs}{origin_flag}"',
+            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs}{origin_flag}{dc_flag}"',
             "        start_time: 1s",
             "        expected_final_state: running",
             "        environment:",
@@ -68,7 +69,7 @@ def main():
         ]
 
     Path(args.out).write_text("\n".join(lines) + "\n")
-    print(f"Generated {args.out} ({args.mode}, {args.home_bw} Mbps, {args.proofs} proofs, {n} nodes).")
+    print(f"Generated {args.out} ({args.mode}, {args.home_bw} Mbps, {args.proofs} proofs, dc={sum(is_dc)}/{n}).")
 
 
 if __name__ == "__main__":
