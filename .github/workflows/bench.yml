@@ -30,13 +30,13 @@ jobs:
           gcc -O3 transport/bench_mldsa.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lcrypto -o bench_mldsa
           ./bench_mldsa | tee results/mldsa_speed.txt
 
-      - name: Run real QUIC handshake sweep (n=300 + pcap)
+      - name: Run 0-loss QUIC pcap diagnostic
         run: |
           gcc -O3 transport/quic_server.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_server
           gcc -O3 transport/quic_client.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_client
           chmod +x transport/netns.sh
           sudo transport/netns.sh init
-          sudo OPENSSL_BIN=/opt/openssl-3.5/bin/openssl python3 transport/quic_handshake.py --server ./quic_server --client ./quic_client --out results/pq_handshakes_n300.csv
+          sudo OPENSSL_BIN=/opt/openssl-3.5/bin/openssl python3 transport/quic_handshake.py --server ./quic_server --client ./quic_client --out results/pq_handshakes_n300.csv --pcap-only
           sudo transport/netns.sh clean
 
       - uses: actions/upload-artifact@v4
