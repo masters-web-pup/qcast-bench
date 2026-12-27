@@ -19,10 +19,35 @@ def main():
     n = args.nodes
     dc_nodes = [0] + rng.sample(range(1, n), max(1, int(0.20 * n) - 1))
     dc_set = set(dc_nodes)
+    home_nodes = [i for i in range(n) if i not in dc_set]
     bws = ["1 Gbit" if i in dc_set else f"{args.home_bw} Mbit" for i in range(n)]
 
     byz_count = int(round((n - 1) * args.byz_pct))
     byz_set = set(rng.sample(range(1, n), byz_count)) if byz_count > 0 else set()
+
+    # Build asymmetric-degree overlay:
+    # - Home nodes (80%): D_home = 8 (2 DC peers + 6 home peers)
+    # - DC nodes (20%):   D_dc = 16 (8 DC backbone peers + incoming home edges)
+    # - Origin (node 0):  D_origin = 16 (8 DC + 8 home) to prevent origin eclipse
+    adj = {i: set() for i in range(n)}
+
+    # 1. DC-to-DC backbone (each DC connects to 8 other DC nodes)
+    for d in dc_nodes:
+        others = [x for x in dc_nodes if x != d]
+        for target in rng.sample(others, min(8, len(others))):
+            adj[d].add(target)
+
+    # 2. Origin extra diversity (8 home nodes in addition to 8 DC nodes)
+    for h in rng.sample(home_nodes, min(8, len(home_nodes))):
+        adj[0].add(h)
+
+    # 3. Home nodes: 2 DC peers + 6 home peers
+    for h in home_nodes:
+        for d in rng.sample(dc_nodes, min(2, len(dc_nodes))):
+            adj[h].add(d)
+        h_others = [x for x in home_nodes if x != h]
+        for peer in rng.sample(h_others, min(6, len(h_others))):
+            adj[h].add(peer)
 
     lines = [
         "general:",
@@ -50,15 +75,7 @@ def main():
     ]
 
     for i in range(n):
-        peers = set()
-        dc_choices = [d for d in dc_nodes if d != i]
-        for d in rng.sample(dc_choices, min(2, len(dc_choices))):
-            peers.add(d)
-        while len(peers) < 8:
-            p = rng.randrange(n)
-            if p != i:
-                peers.add(p)
-        peer_str = ",".join(f"node{p}:5000" for p in sorted(peers))
+        peer_str = ",".join(f"node{p}:5000" for p in sorted(adj[i]))
         origin_flag = " -origin" if i == 0 else ""
         dc_flag = " -dc" if i in dc_set else ""
         byz_flag = " -byz-withhold" if i in byz_set else ""
