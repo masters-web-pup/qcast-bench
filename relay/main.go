@@ -29,6 +29,7 @@ const (
 	DataShards       = 16
 	ParityShards     = 4
 	TotalShards      = DataShards + ParityShards
+	MaxPushHeight    = 6
 	RMaxRoots        = 2
 	MaxRepairPerRoot = 32
 	MsgChunk         = 1
@@ -52,12 +53,13 @@ type RelayNode struct {
 	ID            uint32
 	Mode          string
 	IsDC          bool
+	ByzWithhold   bool
 	mu            sync.Mutex
 	verifiedRoots map[[32]byte]bool
 	rejectedRoots map[[32]byte]bool
 	rootCount     map[uint64]int
 	chunks        map[[32]byte]map[uint8][]byte
-	maxHFwd       map[[32]byte]map[uint8]int8
+	forwarded     map[[32]byte]map[uint8]bool
 	sendNs        map[[32]byte]int64
 	slotOf        map[[32]byte]uint64
 	aggOf         map[[32]byte]uint32
@@ -71,7 +73,7 @@ type RelayNode struct {
 	pullServed    atomic.Uint64
 }
 
-func NewRelayNode(id uint32, mode string, isDC bool) *RelayNode {
+func NewRelayNode(id uint32, mode string, isDC bool, byz bool) *RelayNode {
 	enc, err := reedsolomon.New(DataShards, ParityShards)
 	if err != nil {
 		log.Fatal(err)
@@ -80,11 +82,12 @@ func NewRelayNode(id uint32, mode string, isDC bool) *RelayNode {
 		ID:            id,
 		Mode:          mode,
 		IsDC:          isDC,
+		ByzWithhold:   byz,
 		verifiedRoots: make(map[[32]byte]bool),
 		rejectedRoots: make(map[[32]byte]bool),
 		rootCount:     make(map[uint64]int),
 		chunks:        make(map[[32]byte]map[uint8][]byte),
-		maxHFwd:       make(map[[32]byte]map[uint8]int8),
+		forwarded:     make(map[[32]byte]map[uint8]bool),
 		sendNs:        make(map[[32]byte]int64),
 		slotOf:        make(map[[32]byte]uint64),
 		aggOf:         make(map[[32]byte]uint32),
@@ -153,6 +156,9 @@ func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Conn
 }
 
 func (n *RelayNode) armRepairTimer(rootID [32]byte) {
+	if n.ByzWithhold {
+		return
+	}
 	go func() {
 		for attempt := 0; attempt < 6; attempt++ {
 			time.Sleep(150 * time.Millisecond)
@@ -181,6 +187,9 @@ func (n *RelayNode) armRepairTimer(rootID [32]byte) {
 }
 
 func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMask uint32) {
+	if n.ByzWithhold {
+		return
+	}
 	n.mu.Lock()
 	if n.rejectedRoots[rootID] || n.repairServed[rootID] >= MaxRepairPerRoot {
 		n.mu.Unlock()
@@ -224,8 +233,11 @@ func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMas
 }
 
 func (n *RelayNode) handleChunk(f ChunkFrame) {
-	// Mandatory chunk-length check prior to root admission / crypto
-	if len(f.Payload) != ChunkSize {
+	// Mandatory chunk-length check and H <= MaxPushHeight bound
+	if len(f.Payload) != ChunkSize || f.Height > MaxPushHeight {
+		return
+	}
+	if n.ByzWithhold {
 		return
 	}
 	_ = n.verifyLeaf(f.Payload)
@@ -253,7 +265,7 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 	}
 	if n.chunks[f.RootID] == nil {
 		n.chunks[f.RootID] = make(map[uint8][]byte)
-		n.maxHFwd[f.RootID] = make(map[uint8]int8)
+		n.forwarded[f.RootID] = make(map[uint8]bool)
 	}
 
 	isNewChunk := false
@@ -262,11 +274,11 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 		isNewChunk = true
 	}
 
-	// Separate forwarding state (maxHFwd) from data receipt to prevent H=0 blackhole
+	// Single-fire forwarding guard: H=0 buffers without marking forwarded;
+	// first arrival with 0 < H <= MaxPushHeight forwards exactly once (blocks ascending-H replay).
 	shouldForward := false
-	prevH, seenFwd := n.maxHFwd[f.RootID][f.ChunkIdx]
-	if f.Height > 0 && (!seenFwd || int8(f.Height) > prevH) {
-		n.maxHFwd[f.RootID][f.ChunkIdx] = int8(f.Height)
+	if f.Height > 0 && !n.forwarded[f.RootID][f.ChunkIdx] {
+		n.forwarded[f.RootID][f.ChunkIdx] = true
 		shouldForward = true
 	}
 
@@ -316,6 +328,9 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 }
 
 func (n *RelayNode) handleFullProof(rootID [32]byte, slot uint64, aggID uint32, sendNs int64, payload []byte) {
+	if n.ByzWithhold {
+		return
+	}
 	n.mu.Lock()
 	if n.decoded[rootID] {
 		n.mu.Unlock()
@@ -466,11 +481,12 @@ func main() {
 	peersFlag := flag.String("peers", "", "comma-separated peer host:port list")
 	isOrigin := flag.Bool("origin", false, "originate 256 KiB proof broadcast")
 	isDC := flag.Bool("dc", false, "datacenter relay tier (1 Gbps)")
+	byzWithhold := flag.Bool("byz-withhold", false, "Byzantine withholding node")
 	mode := flag.String("mode", "qcast", "qcast, gossipsub, or seacast")
 	proofs := flag.Int("proofs", 1, "number of concurrent 256 KiB proofs")
 	flag.Parse()
 
-	node := NewRelayNode(uint32(*id), *mode, *isDC)
+	node := NewRelayNode(uint32(*id), *mode, *isDC, *byzWithhold)
 	tlsCfg := generateSelfSignedTLS()
 	qCfg := &quic.Config{
 		MaxIdleTimeout:          60 * time.Second,
@@ -556,10 +572,10 @@ func main() {
 				node.slotOf[rootID] = 1
 				node.aggOf[rootID] = aggID
 				node.chunks[rootID] = make(map[uint8][]byte)
-				node.maxHFwd[rootID] = make(map[uint8]int8)
+				node.forwarded[rootID] = make(map[uint8]bool)
 				for j := 0; j < TotalShards; j++ {
 					node.chunks[rootID][uint8(j)] = shards[j]
-					node.maxHFwd[rootID][uint8(j)] = 6
+					node.forwarded[rootID][uint8(j)] = true
 				}
 				node.decoded[rootID] = true
 				peersCopy := append([]quic.Connection(nil), node.peers...)
@@ -578,7 +594,7 @@ func main() {
 						Slot:     1,
 						AggID:    aggID,
 						ChunkIdx: uint8(j),
-						Height:   6,
+						Height:   MaxPushHeight,
 						SendNs:   sendNs,
 						Payload:  shards[j],
 					}
