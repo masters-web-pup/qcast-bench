@@ -161,7 +161,24 @@ func (n *RelayNode) armRepairTimer(rootID [32]byte) {
 	}
 	go func() {
 		for attempt := 0; attempt < 6; attempt++ {
-			time.Sleep(150 * time.Millisecond)
+			// Adaptive grace period scaled by concurrent undecoded roots to prevent repair storms
+			n.mu.Lock()
+			activeRoots := 0
+			for r := range n.verifiedRoots {
+				if !n.decoded[r] && !n.rejectedRoots[r] {
+					activeRoots++
+				}
+			}
+			n.mu.Unlock()
+			if activeRoots < 1 {
+				activeRoots = 1
+			}
+			waitMs := 250 + 120*(activeRoots-1) + attempt*100
+			if waitMs > 1200 {
+				waitMs = 1200
+			}
+			time.Sleep(time.Duration(waitMs) * time.Millisecond)
+
 			n.mu.Lock()
 			if n.decoded[rootID] || n.rejectedRoots[rootID] {
 				n.mu.Unlock()
@@ -581,10 +598,8 @@ func main() {
 				peersCopy := append([]quic.Connection(nil), node.peers...)
 				node.mu.Unlock()
 
-				fan := 4
-				if *mode == "seacast" {
-					fan = 6
-				}
+				// Spread origin chunks across 8 of D_origin=16 diverse peers to prevent origin eclipse
+				fan := 8
 				if fan > len(peersCopy) {
 					fan = len(peersCopy)
 				}
