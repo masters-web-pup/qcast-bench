@@ -6,59 +6,9 @@ on:
     branches: [ main ]
 
 jobs:
-  transport_novalidate:
+  relay_pass1:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build OpenSSL 3.5.0
-        run: |
-          sudo apt-get update && sudo apt-get install -y build-essential perl iproute2 tcpdump python3-numpy
-          curl -sL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz | tar xz
-          cd openssl-3.5.0
-          ./Configure --prefix=/opt/openssl-3.5 --openssldir=/opt/openssl-3.5
-          make -j$(nproc)
-          sudo make install
-          echo "/opt/openssl-3.5/lib64" | sudo tee /etc/ld.so.conf.d/openssl-3.5.conf
-          sudo ldconfig
-
-      - name: Run OpenSSL 3.5.0 NO_VALIDATE 0-loss diagnostic
-        run: |
-          mkdir -p results
-          gcc -O3 transport/quic_server.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_server
-          gcc -O3 transport/quic_client.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_client
-          chmod +x transport/netns.sh
-          sudo transport/netns.sh init
-          sudo bash -c '
-            mkdir -p /tmp/nv_certs
-            for alg in ed25519 mldsa44 mldsa65; do
-              /opt/openssl-3.5/bin/openssl req -x509 -newkey $alg -keyout /tmp/nv_certs/$alg.key -out /tmp/nv_certs/$alg.crt -days 1 -nodes -subj /CN=node-$alg 2>/dev/null
-              ip netns exec ns_srv tc qdisc replace dev veth_srv root netem delay 50ms
-              ip netns exec ns_cli tc qdisc replace dev veth_cli root netem delay 50ms
-              ip netns exec ns_srv ./quic_server 4433 /tmp/nv_certs/$alg.crt /tmp/nv_certs/$alg.key 1 >/dev/null 2>&1 &
-              SRV_PID=$!
-              sleep 0.3
-              ip netns exec ns_cli tcpdump -l -i veth_cli -nn -tt udp port 4433 > results/pcap_novalidate_${alg}.txt 2>/dev/null &
-              TD_PID=$!
-              sleep 0.3
-              ip netns exec ns_cli ./quic_client 10.0.0.1 4433 10 0 > results/novalidate_${alg}.txt
-              sleep 0.3
-              kill -INT $TD_PID 2>/dev/null || true
-              kill $SRV_PID 2>/dev/null || true
-              wait $SRV_PID 2>/dev/null || true
-            done
-          '
-          sudo transport/netns.sh clean
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: transport-novalidate
-          path: results/
-
-  relay_step1:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -66,6 +16,14 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+
+      - name: Run Direct 1,000-Iteration Go RS + Merkle Benchmark
+        working-directory: relay
+        run: |
+          mkdir -p ../results
+          lscpu > ../results/cpu_info.txt
+          go mod tidy
+          go run bench_merkle.go | tee ../results/merkle_direct_bench.txt
 
       - name: Install Shadow
         run: |
@@ -85,32 +43,24 @@ jobs:
       - name: Build relay binary
         working-directory: relay
         run: |
-          go mod tidy
           go build -o qcast-relay main.go
 
-      - name: Run Shadow 25Mbps 4p/8p + 33% Byzantine withholding
+      - name: Run 5-Seed Asymmetric Shadow Suite (25M 4p/8p/Byz33 + 15M 4p/8p)
         working-directory: relay
         run: |
-          mkdir -p ../results
-          for PROOFS in 4 8; do
-            for SEED in 42 43 44; do
-              TAG="qcast_25mbps_${PROOFS}p_s${SEED}"
+          for cfg in "25 4 0.0" "25 8 0.0" "25 1 0.33" "15 4 0.0" "15 8 0.0"; do
+            set -- $cfg
+            BW=$1; PROOFS=$2; BYZ=$3
+            for SEED in 42 43 44 45 46; do
+              TAG="qcast_${BW}mbps_${PROOFS}p_byz${BYZ}_s${SEED}"
               rm -rf shadow.data
-              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs $PROOFS --seed $SEED --out shadow.yaml
+              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw $BW --proofs $PROOFS --byz-pct $BYZ --seed $SEED --out shadow.yaml
               shadow --progress false --parallelism 4 shadow.yaml
               python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
             done
           done
 
-          for SEED in 42 43 44; do
-            TAG="qcast_25mbps_1p_byz33_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs 1 --byz-pct 0.33 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-results-step1
+          name: relay-results-pass1-final
           path: results/
