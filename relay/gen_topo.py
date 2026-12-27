@@ -7,16 +7,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--nodes", type=int, default=100)
     parser.add_argument("--bin", required=True)
-    parser.add_argument("--mode", default="qcast", choices=["qcast", "gossipsub"])
+    parser.add_argument("--mode", default="qcast", choices=["qcast", "gossipsub", "seacast"])
     parser.add_argument("--home-bw", type=int, default=25)
     parser.add_argument("--proofs", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", default="shadow.yaml")
     args = parser.parse_args()
 
-    rng = random.Random(42)
+    rng = random.Random(args.seed)
     n = args.nodes
-    is_dc = [i == 0 or rng.random() >= 0.80 for i in range(n)]
-    bws = ["1 Gbit" if dc else f"{args.home_bw} Mbit" for dc in is_dc]
+    dc_nodes = [0] + rng.sample(range(1, n), max(1, int(0.20 * n) - 1))
+    dc_set = set(dc_nodes)
+    bws = ["1 Gbit" if i in dc_set else f"{args.home_bw} Mbit" for i in range(n)]
 
     lines = [
         "general:",
@@ -45,13 +47,17 @@ def main():
 
     for i in range(n):
         peers = set()
+        # Guarantee every node has at least 2 datacenter neighbors (eliminates zero-DC home isolation)
+        dc_choices = [d for d in dc_nodes if d != i]
+        for d in rng.sample(dc_choices, min(2, len(dc_choices))):
+            peers.add(d)
         while len(peers) < 8:
             p = rng.randrange(n)
             if p != i:
                 peers.add(p)
         peer_str = ",".join(f"node{p}:5000" for p in sorted(peers))
         origin_flag = " -origin" if i == 0 else ""
-        dc_flag = " -dc" if is_dc[i] else ""
+        dc_flag = " -dc" if i in dc_set else ""
 
         lines += [
             f"  node{i}:",
@@ -69,7 +75,7 @@ def main():
         ]
 
     Path(args.out).write_text("\n".join(lines) + "\n")
-    print(f"Generated {args.out} ({args.mode}, {args.home_bw} Mbps, {args.proofs} proofs, dc={sum(is_dc)}/{n}).")
+    print(f"Generated {args.out} (mode={args.mode}, bw={args.home_bw}M, proofs={args.proofs}, seed={args.seed}, dc={len(dc_set)}/{n}).")
 
 
 if __name__ == "__main__":
