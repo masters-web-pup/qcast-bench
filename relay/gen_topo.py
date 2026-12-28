@@ -12,6 +12,8 @@ def main():
     parser.add_argument("--proofs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--byz-pct", type=float, default=0.0)
+    parser.add_argument("--sybil-nodes", type=int, default=0)
+    parser.add_argument("--no-dos-gate", action="store_true")
     parser.add_argument("--out", default="shadow.yaml")
     args = parser.parse_args()
 
@@ -25,23 +27,18 @@ def main():
     byz_count = int(round((n - 1) * args.byz_pct))
     byz_set = set(rng.sample(range(1, n), byz_count)) if byz_count > 0 else set()
 
-    # Build asymmetric-degree overlay:
-    # - Home nodes (80%): D_home = 8 (2 DC peers + 6 home peers)
-    # - DC nodes (20%):   D_dc = 16 (8 DC backbone peers + incoming home edges)
-    # - Origin (node 0):  D_origin = 16 (8 DC + 8 home) to prevent origin eclipse
-    adj = {i: set() for i in range(n)}
+    # Target the first 2 non-origin DC relays as flood victims when --sybil-nodes > 0
+    victim_dcs = set(dc_nodes[1:3]) if args.sybil_nodes > 0 else set()
 
-    # 1. DC-to-DC backbone (each DC connects to 8 other DC nodes)
+    adj = {i: set() for i in range(n)}
     for d in dc_nodes:
         others = [x for x in dc_nodes if x != d]
         for target in rng.sample(others, min(8, len(others))):
             adj[d].add(target)
 
-    # 2. Origin extra diversity (8 home nodes in addition to 8 DC nodes)
     for h in rng.sample(home_nodes, min(8, len(home_nodes))):
         adj[0].add(h)
 
-    # 3. Home nodes: 2 DC peers + 6 home peers
     for h in home_nodes:
         for d in rng.sample(dc_nodes, min(2, len(dc_nodes))):
             adj[h].add(d)
@@ -74,10 +71,13 @@ def main():
         "hosts:",
     ]
 
+    no_dos_flag = " -no-dos-gate" if args.no_dos_gate else ""
+
     for i in range(n):
         peer_str = ",".join(f"node{p}:5000" for p in sorted(adj[i]))
         origin_flag = " -origin" if i == 0 else ""
         dc_flag = " -dc" if i in dc_set else ""
+        victim_flag = " -victim" if i in victim_dcs else ""
         byz_flag = " -byz-withhold" if i in byz_set else ""
 
         lines += [
@@ -87,7 +87,26 @@ def main():
             f'    bandwidth_up: "{bws[i]}"',
             "    processes:",
             f"      - path: {Path(args.bin).resolve()}",
-            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs}{origin_flag}{dc_flag}{byz_flag}"',
+            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs}{origin_flag}{dc_flag}{victim_flag}{byz_flag}{no_dos_flag}"',
+            "        start_time: 1s",
+            "        expected_final_state: running",
+            "        environment:",
+            '          QUIC_GO_DISABLE_ECN: "1"',
+            '          QUIC_GO_DISABLE_GSO: "1"',
+        ]
+
+    # Dedicated 1 Gbps Sybil flooders targeting victim DC hubs
+    victim_str = ",".join(f"node{v}:5000" for v in sorted(victim_dcs))
+    for s_idx in range(args.sybil_nodes):
+        sid = n + s_idx
+        lines += [
+            f"  sybil{s_idx}:",
+            "    network_node_id: 0",
+            '    bandwidth_down: "1 Gbit"',
+            '    bandwidth_up: "1 Gbit"',
+            "    processes:",
+            f"      - path: {Path(args.bin).resolve()}",
+            f'        args: "-id {sid} -listen 0.0.0.0:5000 -peers {victim_str} -mode {args.mode} -sybil-flood"',
             "        start_time: 1s",
             "        expected_final_state: running",
             "        environment:",
@@ -96,7 +115,7 @@ def main():
         ]
 
     Path(args.out).write_text("\n".join(lines) + "\n")
-    print(f"Generated {args.out} (mode={args.mode}, bw={args.home_bw}M, proofs={args.proofs}, seed={args.seed}, byz={len(byz_set)}/{n-1}).")
+    print(f"Generated {args.out} (mode={args.mode}, bw={args.home_bw}M, seed={args.seed}, sybils={args.sybil_nodes}, no_dos={args.no_dos_gate}).")
 
 
 if __name__ == "__main__":
