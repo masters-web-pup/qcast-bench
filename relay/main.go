@@ -50,8 +50,9 @@ type ChunkFrame struct {
 }
 
 type verifJob struct {
-	conn  quic.Connection
-	frame ChunkFrame
+	conn      quic.Connection
+	frame     ChunkFrame
+	preDebit  bool
 }
 
 type RelayNode struct {
@@ -79,6 +80,8 @@ type RelayNode struct {
 	chunks         map[[32]byte]map[uint8][]byte
 	maxFwdH        map[[32]byte]map[uint8]uint8
 	fwdCount       map[[32]byte]map[uint8]uint8
+	fwdSenders     map[[32]byte]map[uint8]map[quic.Connection]bool
+	peerChunkH     map[[32]byte]map[uint8]map[quic.Connection]uint8
 	sendNs         map[[32]byte]int64
 	slotOf         map[[32]byte]uint64
 	aggOf          map[[32]byte]uint32
@@ -99,7 +102,6 @@ type RelayNode struct {
 func NewRelayNode(id uint32, mode string, isDC, isVictim, isChurn, byz, sybil, sybilReconn, noDos bool, prefixID uint16) *RelayNode {
 	dataShards, parityShards := 16, 4
 	if mode == "seacast" {
-		// Faithful SEACAST RS(34,17) parameterization
 		dataShards, parityShards = 17, 17
 	}
 	totalShards := dataShards + parityShards
@@ -135,6 +137,8 @@ func NewRelayNode(id uint32, mode string, isDC, isVictim, isChurn, byz, sybil, s
 		chunks:         make(map[[32]byte]map[uint8][]byte),
 		maxFwdH:        make(map[[32]byte]map[uint8]uint8),
 		fwdCount:       make(map[[32]byte]map[uint8]uint8),
+		fwdSenders:     make(map[[32]byte]map[uint8]map[quic.Connection]bool),
+		peerChunkH:     make(map[[32]byte]map[uint8]map[quic.Connection]uint8),
 		sendNs:         make(map[[32]byte]int64),
 		slotOf:         make(map[[32]byte]uint64),
 		aggOf:          make(map[[32]byte]uint32),
@@ -157,20 +161,27 @@ func (n *RelayNode) verifWorker() {
 
 		n.mu.Lock()
 		if n.rejectedRoots[f.RootID] || n.bannedAgg[f.AggID] {
+			if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
+				n.prefixInvalid[f.PrefixID]--
+			}
 			n.mu.Unlock()
 			continue
 		}
 		if n.verifiedRoots[f.RootID] {
+			if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
+				n.prefixInvalid[f.PrefixID]--
+			}
 			n.mu.Unlock()
-			n.processVerifiedChunk(f)
+			n.processVerifiedChunk(job.conn, f)
 			continue
 		}
-		if !n.NoDosGate {
-			if n.bannedPeers[job.conn] || n.rootCount[key] >= RMaxRoots || n.prefixInvalid[f.PrefixID] >= UntrBudgetPerPrefix {
-				n.mu.Unlock()
-				n.sigDropped.Add(1)
-				continue
+		if !n.NoDosGate && (n.bannedPeers[job.conn] || n.rootCount[key] >= RMaxRoots) {
+			if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
+				n.prefixInvalid[f.PrefixID]--
 			}
+			n.mu.Unlock()
+			n.sigDropped.Add(1)
+			continue
 		}
 		n.mu.Unlock()
 
@@ -180,9 +191,9 @@ func (n *RelayNode) verifWorker() {
 		n.sigVerifyUs.Add(1000)
 
 		if f.SigValid == 0 {
+			// Invalid signature: keep the atomic pre-debit and disconnect peer
 			if !n.NoDosGate {
 				n.mu.Lock()
-				n.prefixInvalid[f.PrefixID]++
 				n.bannedPeers[job.conn] = true
 				n.mu.Unlock()
 				_ = job.conn.CloseWithError(1, "invalid_sig")
@@ -190,7 +201,11 @@ func (n *RelayNode) verifWorker() {
 			continue
 		}
 
+		// Valid signature: refund atomic pre-debit and admit root
 		n.mu.Lock()
+		if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
+			n.prefixInvalid[f.PrefixID]--
+		}
 		if !n.verifiedRoots[f.RootID] {
 			if !n.NoDosGate && n.rootCount[key] >= RMaxRoots {
 				n.mu.Unlock()
@@ -205,7 +220,7 @@ func (n *RelayNode) verifWorker() {
 		}
 		n.mu.Unlock()
 
-		n.processVerifiedChunk(f)
+		n.processVerifiedChunk(job.conn, f)
 	}
 }
 
@@ -385,30 +400,41 @@ func (n *RelayNode) handleChunk(conn quic.Connection, f ChunkFrame) {
 	}
 	if n.verifiedRoots[f.RootID] {
 		n.mu.Unlock()
-		n.processVerifiedChunk(f)
+		n.processVerifiedChunk(conn, f)
 		return
 	}
+	preDebit := false
 	if !n.NoDosGate {
 		if n.bannedPeers[conn] || n.rootCount[key] >= RMaxRoots || n.prefixInvalid[f.PrefixID] >= UntrBudgetPerPrefix {
 			n.mu.Unlock()
 			n.sigDropped.Add(1)
 			return
 		}
+		// Atomic pre-debit before dispatching verification (closes 4-core TOCTOU race)
+		n.prefixInvalid[f.PrefixID]++
+		preDebit = true
 	}
 	n.mu.Unlock()
 
 	select {
-	case n.verifCh <- verifJob{conn: conn, frame: f}:
+	case n.verifCh <- verifJob{conn: conn, frame: f, preDebit: preDebit}:
 	default:
+		if preDebit {
+			n.mu.Lock()
+			if n.prefixInvalid[f.PrefixID] > 0 {
+				n.prefixInvalid[f.PrefixID]--
+			}
+			n.mu.Unlock()
+		}
 		n.sigDropped.Add(1)
 	}
 }
 
-func (n *RelayNode) processVerifiedChunk(f ChunkFrame) {
+func (n *RelayNode) processVerifiedChunk(conn quic.Connection, f ChunkFrame) {
 	_ = n.verifyLeaf(f.Payload)
 
 	n.mu.Lock()
-	if n.rejectedRoots[f.RootID] || n.bannedAgg[f.AggID] {
+	if n.rejectedRoots[f.RootID] || n.bannedAgg[f.AggID] || n.bannedPeers[conn] {
 		n.mu.Unlock()
 		return
 	}
@@ -420,7 +446,22 @@ func (n *RelayNode) processVerifiedChunk(f ChunkFrame) {
 		n.chunks[f.RootID] = make(map[uint8][]byte)
 		n.maxFwdH[f.RootID] = make(map[uint8]uint8)
 		n.fwdCount[f.RootID] = make(map[uint8]uint8)
+		n.fwdSenders[f.RootID] = make(map[uint8]map[quic.Connection]bool)
+		n.peerChunkH[f.RootID] = make(map[uint8]map[quic.Connection]uint8)
 	}
+	if n.peerChunkH[f.RootID][f.ChunkIdx] == nil {
+		n.peerChunkH[f.RootID][f.ChunkIdx] = make(map[quic.Connection]uint8)
+		n.fwdSenders[f.RootID][f.ChunkIdx] = make(map[quic.Connection]bool)
+	}
+
+	// Per-sender ascending-H check: disconnect any peer sending strictly higher H on a duplicate (root, j)
+	if prevH, seen := n.peerChunkH[f.RootID][f.ChunkIdx][conn]; seen && f.Height > prevH {
+		n.bannedPeers[conn] = true
+		n.mu.Unlock()
+		_ = conn.CloseWithError(2, "ascending_h_replay")
+		return
+	}
+	n.peerChunkH[f.RootID][f.ChunkIdx][conn] = f.Height
 
 	isNewChunk := false
 	if _, exists := n.chunks[f.RootID][f.ChunkIdx]; !exists {
@@ -428,11 +469,13 @@ func (n *RelayNode) processVerifiedChunk(f ChunkFrame) {
 		isNewChunk = true
 	}
 
-	// H=1-immune bounded re-forward: allows at most 1 re-forward if H strictly increases above maxFwdH
+	// Distinct-sender bounded re-forward: closes two-step H=1 -> H=2 single-peer blackhole
 	shouldForward := false
-	if f.Height > 0 && f.Height > n.maxFwdH[f.RootID][f.ChunkIdx] && n.fwdCount[f.RootID][f.ChunkIdx] < 2 {
+	if f.Height > 0 && f.Height > n.maxFwdH[f.RootID][f.ChunkIdx] &&
+		n.fwdCount[f.RootID][f.ChunkIdx] < 2 && !n.fwdSenders[f.RootID][f.ChunkIdx][conn] {
 		n.maxFwdH[f.RootID][f.ChunkIdx] = f.Height
 		n.fwdCount[f.RootID][f.ChunkIdx]++
+		n.fwdSenders[f.RootID][f.ChunkIdx][conn] = true
 		shouldForward = true
 	}
 
@@ -691,7 +734,6 @@ func main() {
 		}
 	}()
 
-	// Honest churning peers dial in mid-flood (t=7.7s) to test UntrBudget isolation
 	if *isChurn {
 		time.Sleep(6700 * time.Millisecond)
 	} else {
@@ -743,7 +785,7 @@ func main() {
 				}
 				rounds := 1
 				if *sybilReconn {
-					rounds = 20 // Reconnect 20x per Sybil to exercise per-/24 UntrBudget
+					rounds = 20
 				}
 				var seq uint64
 				for r := 0; r < rounds; r++ {
