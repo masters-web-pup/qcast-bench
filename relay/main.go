@@ -116,7 +116,7 @@ func NewRelayNode(id uint32, mode string, isDC, isVictim, byz, sybil, noDos bool
 		repairArmed:   make(map[[32]byte]bool),
 		repairServed:  make(map[[32]byte]int),
 		rs:            enc,
-		verifCh:       make(chan verifJob, 4096),
+		verifCh:       make(chan verifJob, 16384),
 	}
 	for i := 0; i < VerifierCores; i++ {
 		go n.verifWorker()
@@ -476,21 +476,17 @@ func (n *RelayNode) handleFullProof(rootID [32]byte, slot uint64, aggID uint32, 
 	}
 }
 
-func (n *RelayNode) serveConn(c quic.Connection) {
+func (n *RelayNode) serveStream(c quic.Connection, s quic.ReceiveStream) {
+	tbuf := make([]byte, 1)
 	for {
-		s, err := c.AcceptUniStream(context.Background())
-		if err != nil {
-			return
-		}
-		tbuf := make([]byte, 1)
 		if _, err := io.ReadFull(s, tbuf); err != nil {
-			continue
+			return
 		}
 		switch tbuf[0] {
 		case MsgChunk:
 			hdr := make([]byte, 59)
 			if _, err := io.ReadFull(s, hdr); err != nil {
-				continue
+				return
 			}
 			var f ChunkFrame
 			copy(f.RootID[:], hdr[0:32])
@@ -503,14 +499,14 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 			f.SigValid = hdr[58]
 			f.Payload = make([]byte, plen)
 			if _, err := io.ReadFull(s, f.Payload); err != nil {
-				continue
+				return
 			}
 			n.handleChunk(c, f)
 
 		case MsgPullReq:
 			req := make([]byte, 36)
 			if _, err := io.ReadFull(s, req); err != nil {
-				continue
+				return
 			}
 			var rootID [32]byte
 			copy(rootID[:], req[0:32])
@@ -520,7 +516,7 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 		case MsgFullProof:
 			hdr := make([]byte, 56)
 			if _, err := io.ReadFull(s, hdr); err != nil {
-				continue
+				return
 			}
 			var rootID [32]byte
 			copy(rootID[:], hdr[0:32])
@@ -530,10 +526,22 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 			plen := binary.BigEndian.Uint32(hdr[52:56])
 			payload := make([]byte, plen)
 			if _, err := io.ReadFull(s, payload); err != nil {
-				continue
+				return
 			}
 			n.handleFullProof(rootID, slot, aggID, sendNs, payload)
+		default:
+			return
 		}
+	}
+}
+
+func (n *RelayNode) serveConn(c quic.Connection) {
+	for {
+		s, err := c.AcceptUniStream(context.Background())
+		if err != nil {
+			return
+		}
+		go n.serveStream(c, s)
 	}
 }
 
@@ -672,7 +680,7 @@ func main() {
 	}()
 
 	if *sybilFlood {
-		// Start flooding 0.5 s before origin broadcast (t=7.5s) for ~2.5 s
+		// Start flooding 0.5 s before origin broadcast (t=7.5s) over one persistent stream per victim
 		time.Sleep(3500 * time.Millisecond)
 		junk := make([]byte, ChunkSize)
 		_, _ = rand.Read(junk)
@@ -680,24 +688,36 @@ func main() {
 		peersCopy := append([]quic.Connection(nil), node.peers...)
 		node.mu.Unlock()
 
-		for seq := uint64(1); seq <= 500; seq++ {
-			var fakeRoot [32]byte
-			binary.BigEndian.PutUint64(fakeRoot[0:8], uint64(node.ID))
-			binary.BigEndian.PutUint64(fakeRoot[8:16], seq)
-			f := ChunkFrame{
-				RootID:   fakeRoot,
-				Slot:     1,
-				AggID:    1,
-				ChunkIdx: 0,
-				Height:   1,
-				SendNs:   time.Now().UnixNano(),
-				SigValid: 0,
-				Payload:  junk,
-			}
-			for _, p := range peersCopy {
-				go node.sendChunk(p, f)
-			}
-			time.Sleep(5 * time.Millisecond)
+		for _, p := range peersCopy {
+			go func(conn quic.Connection) {
+				stream, err := conn.OpenUniStreamSync(context.Background())
+				if err != nil {
+					return
+				}
+				defer stream.Close()
+				hdr := make([]byte, 60)
+				hdr[0] = MsgChunk
+				binary.BigEndian.PutUint64(hdr[33:41], 1)
+				binary.BigEndian.PutUint32(hdr[41:45], 1)
+				hdr[45] = 0
+				hdr[46] = 1
+				binary.BigEndian.PutUint32(hdr[55:59], uint32(ChunkSize))
+				hdr[59] = 0
+				for seq := uint64(1); seq <= 1000; seq++ {
+					binary.BigEndian.PutUint64(hdr[1:9], uint64(node.ID))
+					binary.BigEndian.PutUint64(hdr[9:17], seq)
+					binary.BigEndian.PutUint64(hdr[47:55], uint64(time.Now().UnixNano()))
+					w1, err1 := stream.Write(hdr)
+					if err1 != nil {
+						return
+					}
+					w2, err2 := stream.Write(junk)
+					if err2 != nil {
+						return
+					}
+					node.egressBytes.Add(uint64(w1 + w2))
+				}
+			}(p)
 		}
 		select {}
 	}
