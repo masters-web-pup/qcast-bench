@@ -23,10 +23,10 @@ def build_gml(xatu_rtt: bool) -> list[str]:
         ]
 
     # 4-region Xatu-calibrated GML: 0=NA(40%), 1=EU(35%), 2=Asia(18%), 3=Oceania(7%)
-    # One-way latencies = RTT / 2
+    # One-way latencies = RTT / 2 (integer units required by Shadow GML parser)
     edges = [
         (0, 0, "15 ms"), (1, 1, "15 ms"), (2, 2, "20 ms"), (3, 3, "20 ms"),
-        (0, 1, "42.5 ms"), (0, 2, "80 ms"), (0, 3, "85 ms"),
+        (0, 1, "42500 us"), (0, 2, "80 ms"), (0, 3, "85 ms"),
         (1, 2, "80 ms"), (1, 3, "90 ms"), (2, 3, "55 ms"),
     ]
     gml = ["      graph [", "        directed 0"]
