@@ -672,7 +672,7 @@ func main() {
 	}()
 
 	if *sybilFlood {
-		// Start flooding 0.5 s before origin broadcast (t=7.5s) for 2.5 s (~655 Mbps per victim DC node)
+		// Start flooding 0.5 s before origin broadcast (t=7.5s) for ~2.5 s
 		time.Sleep(3500 * time.Millisecond)
 		junk := make([]byte, ChunkSize)
 		_, _ = rand.Read(junk)
@@ -680,13 +680,7 @@ func main() {
 		peersCopy := append([]quic.Connection(nil), node.peers...)
 		node.mu.Unlock()
 
-		ticker := time.NewTicker(2 * time.Millisecond)
-		defer ticker.Stop()
-		deadline := time.Now().Add(2500 * time.Millisecond)
-		var seq uint64
-		for time.Now().Before(deadline) {
-			<-ticker.C
-			seq++
+		for seq := uint64(1); seq <= 500; seq++ {
 			var fakeRoot [32]byte
 			binary.BigEndian.PutUint64(fakeRoot[0:8], uint64(node.ID))
 			binary.BigEndian.PutUint64(fakeRoot[8:16], seq)
@@ -703,6 +697,7 @@ func main() {
 			for _, p := range peersCopy {
 				go node.sendChunk(p, f)
 			}
+			time.Sleep(5 * time.Millisecond)
 		}
 		select {}
 	}
