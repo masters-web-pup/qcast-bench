@@ -50,9 +50,9 @@ type ChunkFrame struct {
 }
 
 type verifJob struct {
-	conn      quic.Connection
-	frame     ChunkFrame
-	preDebit  bool
+	conn     quic.Connection
+	frame    ChunkFrame
+	preDebit bool
 }
 
 type RelayNode struct {
@@ -191,7 +191,6 @@ func (n *RelayNode) verifWorker() {
 		n.sigVerifyUs.Add(1000)
 
 		if f.SigValid == 0 {
-			// Invalid signature: keep the atomic pre-debit and disconnect peer
 			if !n.NoDosGate {
 				n.mu.Lock()
 				n.bannedPeers[job.conn] = true
@@ -201,7 +200,6 @@ func (n *RelayNode) verifWorker() {
 			continue
 		}
 
-		// Valid signature: refund atomic pre-debit and admit root
 		n.mu.Lock()
 		if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
 			n.prefixInvalid[f.PrefixID]--
@@ -410,7 +408,6 @@ func (n *RelayNode) handleChunk(conn quic.Connection, f ChunkFrame) {
 			n.sigDropped.Add(1)
 			return
 		}
-		// Atomic pre-debit before dispatching verification (closes 4-core TOCTOU race)
 		n.prefixInvalid[f.PrefixID]++
 		preDebit = true
 	}
@@ -446,8 +443,10 @@ func (n *RelayNode) processVerifiedChunk(conn quic.Connection, f ChunkFrame) {
 		n.chunks[f.RootID] = make(map[uint8][]byte)
 		n.maxFwdH[f.RootID] = make(map[uint8]uint8)
 		n.fwdCount[f.RootID] = make(map[uint8]uint8)
-		n.fwdSenders[f.RootID] = make(map[uint8]map[quic.Connection]bool)
+	}
+	if n.peerChunkH[f.RootID] == nil {
 		n.peerChunkH[f.RootID] = make(map[uint8]map[quic.Connection]uint8)
+		n.fwdSenders[f.RootID] = make(map[uint8]map[quic.Connection]bool)
 	}
 	if n.peerChunkH[f.RootID][f.ChunkIdx] == nil {
 		n.peerChunkH[f.RootID][f.ChunkIdx] = make(map[quic.Connection]uint8)
@@ -874,6 +873,8 @@ func main() {
 				node.chunks[rootID] = make(map[uint8][]byte)
 				node.maxFwdH[rootID] = make(map[uint8]uint8)
 				node.fwdCount[rootID] = make(map[uint8]uint8)
+				node.fwdSenders[rootID] = make(map[uint8]map[quic.Connection]bool)
+				node.peerChunkH[rootID] = make(map[uint8]map[quic.Connection]uint8)
 				for j := 0; j < node.TotalShards; j++ {
 					node.chunks[rootID][uint8(j)] = shards[j]
 					node.maxFwdH[rootID][uint8(j)] = MaxPushHeight
