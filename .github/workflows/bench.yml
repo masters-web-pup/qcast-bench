@@ -6,7 +6,7 @@ on:
     branches: [ main ]
 
 jobs:
-  relay_step2_dos:
+  relay_passb_staggered:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -38,27 +38,52 @@ jobs:
           go mod tidy
           go build -o qcast-relay main.go
 
-      - name: Run 5-Seed Shadow Stage-1 Sybil Distinct-Root Flood (Q-Cast Gate vs. No Gate)
+      - name: Run 5-Seed Staggered 8-Proof Shadow Emulation (25 Mbps & 15 Mbps)
         working-directory: relay
         run: |
           mkdir -p ../results
-          for SEED in 42 43 44 45 46; do
-            # 1. Q-Cast Stage-1 Gate ON
-            TAG="qcast_sybil_gate_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs 1 --sybil-nodes 10 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            # 2. No Stage-1 Gate (Naive Cache Bypass)
-            TAG="qcast_sybil_nogate_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs 1 --sybil-nodes 10 --no-dos-gate --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+          for BW in 25 15; do
+            for SEED in 42 43 44 45 46; do
+              TAG="qcast_${BW}mbps_8p_stagger2x750_s${SEED}"
+              rm -rf shadow.data
+              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw $BW --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
+              shadow --progress false --parallelism 4 shadow.yaml
+              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+            done
           done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-results-step2-dos
+          name: relay-results-passb-staggered
+          path: results/
+
+  transport_passb_n1000:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build OpenSSL 3.5.0
+        run: |
+          sudo apt-get update && sudo apt-get install -y build-essential perl iproute2 python3-numpy
+          curl -sL https://github.com/openssl/openssl/releases/download/openssl-3.5.0/openssl-3.5.0.tar.gz | tar xz
+          cd openssl-3.5.0
+          ./Configure --prefix=/opt/openssl-3.5 --openssldir=/opt/openssl-3.5
+          make -j$(nproc)
+          sudo make install
+          echo "/opt/openssl-3.5/lib64" | sudo tee /etc/ld.so.conf.d/openssl-3.5.conf
+          sudo ldconfig
+
+      - name: Run n=1000 OpenSSL 3.5.0 UDP QUIC Benchmark
+        run: |
+          gcc -O3 transport/quic_server.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_server
+          gcc -O3 transport/quic_client.c -I/opt/openssl-3.5/include -L/opt/openssl-3.5/lib64 -Wl,-rpath,/opt/openssl-3.5/lib64 -lssl -lcrypto -o quic_client
+          chmod +x transport/netns.sh
+          sudo transport/netns.sh init
+          sudo python3 transport/quic_bench_n1000.py | tee results/openssl_n1000_log.txt
+          sudo transport/netns.sh clean
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: transport-results-passb-n1000
           path: results/
