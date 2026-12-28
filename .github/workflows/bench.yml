@@ -6,9 +6,9 @@ on:
     branches: [ main ]
 
 jobs:
-  relay_pass1:
+  relay_step2_dos:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -16,14 +16,6 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.24'
-
-      - name: Run Direct 1,000-Iteration Go RS + Merkle Benchmark
-        working-directory: relay
-        run: |
-          mkdir -p ../results
-          lscpu > ../results/cpu_info.txt
-          go mod tidy
-          go run bench_merkle.go | tee ../results/merkle_direct_bench.txt
 
       - name: Install Shadow
         run: |
@@ -43,24 +35,30 @@ jobs:
       - name: Build relay binary
         working-directory: relay
         run: |
+          go mod tidy
           go build -o qcast-relay main.go
 
-      - name: Run 5-Seed Asymmetric Shadow Suite (25M 4p/8p/Byz33 + 15M 4p/8p)
+      - name: Run 5-Seed Shadow Stage-1 Sybil Distinct-Root Flood (Q-Cast Gate vs. No Gate)
         working-directory: relay
         run: |
-          for cfg in "25 4 0.0" "25 8 0.0" "25 1 0.33" "15 4 0.0" "15 8 0.0"; do
-            set -- $cfg
-            BW=$1; PROOFS=$2; BYZ=$3
-            for SEED in 42 43 44 45 46; do
-              TAG="qcast_${BW}mbps_${PROOFS}p_byz${BYZ}_s${SEED}"
-              rm -rf shadow.data
-              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw $BW --proofs $PROOFS --byz-pct $BYZ --seed $SEED --out shadow.yaml
-              shadow --progress false --parallelism 4 shadow.yaml
-              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-            done
+          mkdir -p ../results
+          for SEED in 42 43 44 45 46; do
+            # 1. Q-Cast Stage-1 Gate ON
+            TAG="qcast_sybil_gate_s${SEED}"
+            rm -rf shadow.data
+            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs 1 --sybil-nodes 10 --seed $SEED --out shadow.yaml
+            shadow --progress false --parallelism 4 shadow.yaml
+            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+
+            # 2. No Stage-1 Gate (Naive Cache Bypass)
+            TAG="qcast_sybil_nogate_s${SEED}"
+            rm -rf shadow.data
+            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs 1 --sybil-nodes 10 --no-dos-gate --seed $SEED --out shadow.yaml
+            shadow --progress false --parallelism 4 shadow.yaml
+            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
           done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-results-pass1-final
+          name: relay-results-step2-dos
           path: results/
