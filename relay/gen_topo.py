@@ -10,6 +10,8 @@ def main():
     parser.add_argument("--mode", default="qcast", choices=["qcast", "gossipsub", "seacast"])
     parser.add_argument("--home-bw", type=int, default=25)
     parser.add_argument("--proofs", type=int, default=1)
+    parser.add_argument("--stagger-batch", type=int, default=0)
+    parser.add_argument("--stagger-ms", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--byz-pct", type=float, default=0.0)
     parser.add_argument("--sybil-nodes", type=int, default=0)
@@ -26,8 +28,6 @@ def main():
 
     byz_count = int(round((n - 1) * args.byz_pct))
     byz_set = set(rng.sample(range(1, n), byz_count)) if byz_count > 0 else set()
-
-    # Target the first 2 non-origin DC relays as flood victims when --sybil-nodes > 0
     victim_dcs = set(dc_nodes[1:3]) if args.sybil_nodes > 0 else set()
 
     adj = {i: set() for i in range(n)}
@@ -48,7 +48,7 @@ def main():
 
     lines = [
         "general:",
-        "  stop_time: 22s",
+        "  stop_time: 23s",
         "  model_unblocked_syscall_latency: true",
         "network:",
         "  graph:",
@@ -72,6 +72,7 @@ def main():
     ]
 
     no_dos_flag = " -no-dos-gate" if args.no_dos_gate else ""
+    stagger_flags = f" -stagger-batch {args.stagger_batch} -stagger-ms {args.stagger_ms}" if args.stagger_batch > 0 else ""
 
     for i in range(n):
         peer_str = ",".join(f"node{p}:5000" for p in sorted(adj[i]))
@@ -87,7 +88,7 @@ def main():
             f'    bandwidth_up: "{bws[i]}"',
             "    processes:",
             f"      - path: {Path(args.bin).resolve()}",
-            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs}{origin_flag}{dc_flag}{victim_flag}{byz_flag}{no_dos_flag}"',
+            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs}{stagger_flags}{origin_flag}{dc_flag}{victim_flag}{byz_flag}{no_dos_flag}"',
             "        start_time: 1s",
             "        expected_final_state: running",
             "        environment:",
@@ -95,7 +96,6 @@ def main():
             '          QUIC_GO_DISABLE_GSO: "1"',
         ]
 
-    # Dedicated 1 Gbps Sybil flooders targeting victim DC hubs
     victim_str = ",".join(f"node{v}:5000" for v in sorted(victim_dcs))
     for s_idx in range(args.sybil_nodes):
         sid = n + s_idx
@@ -115,7 +115,7 @@ def main():
         ]
 
     Path(args.out).write_text("\n".join(lines) + "\n")
-    print(f"Generated {args.out} (mode={args.mode}, bw={args.home_bw}M, seed={args.seed}, sybils={args.sybil_nodes}, no_dos={args.no_dos_gate}).")
+    print(f"Generated {args.out} (mode={args.mode}, bw={args.home_bw}M, proofs={args.proofs}, stagger={args.stagger_batch}@{args.stagger_ms}ms, seed={args.seed}).")
 
 
 if __name__ == "__main__":
