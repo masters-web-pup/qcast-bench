@@ -148,7 +148,6 @@ func (n *RelayNode) verifWorker() {
 		}
 		n.mu.Unlock()
 
-		// Calibrated 1,000 us leanXMSS header verification on 4-core validator pool
 		time.Sleep(1 * time.Millisecond)
 		n.sigVerifies.Add(1)
 		n.sigVerifyUs.Add(1000)
@@ -620,7 +619,9 @@ func main() {
 	sybilFlood := flag.Bool("sybil-flood", false, "Sybil distinct-root flooder")
 	noDosGate := flag.Bool("no-dos-gate", false, "disable Stage-1 DoS admission gate")
 	mode := flag.String("mode", "qcast", "qcast, gossipsub, or seacast")
-	proofs := flag.Int("proofs", 1, "number of concurrent 256 KiB proofs")
+	proofs := flag.Int("proofs", 1, "number of 256 KiB proofs")
+	staggerBatch := flag.Int("stagger-batch", 0, "proofs emitted per staggered wave (0=synchronous)")
+	staggerMs := flag.Int("stagger-ms", 0, "delay in ms between staggered waves")
 	flag.Parse()
 
 	node := NewRelayNode(uint32(*id), *mode, *isDC, *isVictim, *byzWithhold, *sybilFlood, *noDosGate)
@@ -672,7 +673,7 @@ func main() {
 	}
 
 	go func() {
-		time.Sleep(15 * time.Second)
+		time.Sleep(16 * time.Second)
 		fmt.Printf("STATS node=%d mode=%s dc=%v victim=%v egress_bytes=%d pull_sent=%d pull_served=%d sig_verifies=%d sig_dropped=%d sig_verify_us=%d\n",
 			node.ID, node.Mode, node.IsDC, node.IsVictim, node.egressBytes.Load(),
 			node.pullSent.Load(), node.pullServed.Load(),
@@ -680,7 +681,6 @@ func main() {
 	}()
 
 	if *sybilFlood {
-		// Start flooding 0.5 s before origin broadcast (t=7.5s) over one persistent stream per victim
 		time.Sleep(3500 * time.Millisecond)
 		junk := make([]byte, ChunkSize)
 		_, _ = rand.Read(junk)
@@ -725,6 +725,9 @@ func main() {
 	if *isOrigin {
 		time.Sleep(4 * time.Second)
 		for pIdx := 0; pIdx < *proofs; pIdx++ {
+			if *staggerBatch > 0 && *staggerMs > 0 && pIdx > 0 && pIdx%*staggerBatch == 0 {
+				time.Sleep(time.Duration(*staggerMs) * time.Millisecond)
+			}
 			proof := make([]byte, 256*1024)
 			_, _ = rand.Read(proof)
 			sendNs := time.Now().UnixNano()
