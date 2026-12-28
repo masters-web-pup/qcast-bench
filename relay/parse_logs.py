@@ -5,7 +5,11 @@ from pathlib import Path
 import numpy as np
 
 DEC_RE = re.compile(r"DECODED node=(\d+) slot=(\d+) agg=(\d+) latency_ms=([\d\.]+)")
-STAT_RE = re.compile(r"STATS node=(\d+) mode=(\w+) dc=(true|false) egress_bytes=(\d+) pull_sent=(\d+) pull_served=(\d+)")
+STAT_RE = re.compile(
+    r"STATS node=(\d+) mode=(\w+) dc=(true|false) victim=(true|false) "
+    r"egress_bytes=(\d+) pull_sent=(\d+) pull_served=(\d+) "
+    r"sig_verifies=(\d+) sig_dropped=(\d+) sig_verify_us=(\d+)"
+)
 
 
 def main():
@@ -32,25 +36,29 @@ def main():
                     "node": int(ms.group(1)),
                     "mode": ms.group(2),
                     "dc": ms.group(3) == "true",
-                    "egress_bytes": int(ms.group(4)),
-                    "pull_sent": int(ms.group(5)),
-                    "pull_served": int(ms.group(6)),
+                    "victim": ms.group(4) == "true",
+                    "egress_bytes": int(ms.group(5)),
+                    "pull_sent": int(ms.group(6)),
+                    "pull_served": int(ms.group(7)),
+                    "sig_verifies": int(ms.group(8)),
+                    "sig_dropped": int(ms.group(9)),
+                    "sig_verify_us": int(ms.group(10)),
                 })
 
     if not dec_rows:
         raise SystemExit("No DECODED lines found.")
 
     lats = np.array([r["latency_ms"] for r in dec_rows])
-    home_eg = np.array([r["egress_bytes"] / (1024 * 1024) for r in stats_rows if not r["dc"]]) if stats_rows else np.array([0.0])
-    dc_eg = np.array([r["egress_bytes"] / (1024 * 1024) for r in stats_rows if r["dc"]]) if stats_rows else np.array([0.0])
-    pulls_sent = sum(r["pull_sent"] for r in stats_rows)
-    pulls_served = sum(r["pull_served"] for r in stats_rows)
+    victims = [r for r in stats_rows if r["victim"]]
+    v_ver = np.mean([r["sig_verifies"] for r in victims]) if victims else 0.0
+    v_drop = np.mean([r["sig_dropped"] for r in victims]) if victims else 0.0
+    # 4-core CPU utilization over the 2.5 s Sybil flood window (4 * 2,500,000 us = 10,000,000 us)
+    v_cpu_pct = min(100.0, (np.mean([r["sig_verify_us"] for r in victims]) / 10_000_000.0) * 100.0) if victims else 0.0
 
     print(
         f"decoded_events={len(dec_rows)} unique_nodes={len(set(r['node'] for r in dec_rows))} "
         f"p50={np.percentile(lats, 50):.2f}ms p95={np.percentile(lats, 95):.2f}ms p99={np.percentile(lats, 99):.2f}ms "
-        f"home_egress={np.mean(home_eg):.3f}MiB dc_egress={np.mean(dc_eg):.3f}MiB "
-        f"pull_sent={pulls_sent} pull_served={pulls_served}"
+        f"victim_verifies={v_ver:.1f} victim_dropped={v_drop:.1f} victim_4core_cpu={v_cpu_pct:.2f}%"
     )
 
     with open(args.out, "w", newline="") as f:
@@ -61,7 +69,13 @@ def main():
     if stats_rows:
         stats_out = args.out.replace(".csv", "_stats.csv")
         with open(stats_out, "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=["node", "mode", "dc", "egress_bytes", "pull_sent", "pull_served"])
+            w = csv.DictWriter(
+                f,
+                fieldnames=[
+                    "node", "mode", "dc", "victim", "egress_bytes",
+                    "pull_sent", "pull_served", "sig_verifies", "sig_dropped", "sig_verify_us",
+                ],
+            )
             w.writeheader()
             w.writerows(stats_rows)
 
