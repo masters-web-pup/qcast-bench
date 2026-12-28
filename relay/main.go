@@ -31,6 +31,8 @@ const (
 	TotalShards      = DataShards + ParityShards
 	MaxPushHeight    = 6
 	RMaxRoots        = 2
+	UntrBudget       = 16
+	VerifierCores    = 4
 	MaxRepairPerRoot = 32
 	MsgChunk         = 1
 	MsgPullReq       = 2
@@ -46,17 +48,27 @@ type ChunkFrame struct {
 	ChunkIdx uint8
 	Height   uint8
 	SendNs   int64
+	SigValid uint8
 	Payload  []byte
+}
+
+type verifJob struct {
+	conn  quic.Connection
+	frame ChunkFrame
 }
 
 type RelayNode struct {
 	ID            uint32
 	Mode          string
 	IsDC          bool
+	IsVictim      bool
 	ByzWithhold   bool
+	SybilFlood    bool
+	NoDosGate     bool
 	mu            sync.Mutex
 	verifiedRoots map[[32]byte]bool
 	rejectedRoots map[[32]byte]bool
+	bannedPeers   map[quic.Connection]bool
 	rootCount     map[uint64]int
 	chunks        map[[32]byte]map[uint8][]byte
 	forwarded     map[[32]byte]map[uint8]bool
@@ -68,23 +80,32 @@ type RelayNode struct {
 	repairServed  map[[32]byte]int
 	peers         []quic.Connection
 	rs            reedsolomon.Encoder
+	verifCh       chan verifJob
+	untrInvalid   atomic.Int64
 	egressBytes   atomic.Uint64
 	pullSent      atomic.Uint64
 	pullServed    atomic.Uint64
+	sigVerifies   atomic.Uint64
+	sigDropped    atomic.Uint64
+	sigVerifyUs   atomic.Uint64
 }
 
-func NewRelayNode(id uint32, mode string, isDC bool, byz bool) *RelayNode {
+func NewRelayNode(id uint32, mode string, isDC, isVictim, byz, sybil, noDos bool) *RelayNode {
 	enc, err := reedsolomon.New(DataShards, ParityShards)
 	if err != nil {
 		log.Fatal(err)
 	}
-	return &RelayNode{
+	n := &RelayNode{
 		ID:            id,
 		Mode:          mode,
 		IsDC:          isDC,
+		IsVictim:      isVictim,
 		ByzWithhold:   byz,
+		SybilFlood:    sybil,
+		NoDosGate:     noDos,
 		verifiedRoots: make(map[[32]byte]bool),
 		rejectedRoots: make(map[[32]byte]bool),
+		bannedPeers:   make(map[quic.Connection]bool),
 		rootCount:     make(map[uint64]int),
 		chunks:        make(map[[32]byte]map[uint8][]byte),
 		forwarded:     make(map[[32]byte]map[uint8]bool),
@@ -95,6 +116,70 @@ func NewRelayNode(id uint32, mode string, isDC bool, byz bool) *RelayNode {
 		repairArmed:   make(map[[32]byte]bool),
 		repairServed:  make(map[[32]byte]int),
 		rs:            enc,
+		verifCh:       make(chan verifJob, 4096),
+	}
+	for i := 0; i < VerifierCores; i++ {
+		go n.verifWorker()
+	}
+	return n
+}
+
+func (n *RelayNode) verifWorker() {
+	for job := range n.verifCh {
+		f := job.frame
+		key := (f.Slot << 32) | uint64(f.AggID)
+
+		n.mu.Lock()
+		if n.rejectedRoots[f.RootID] {
+			n.mu.Unlock()
+			continue
+		}
+		if n.verifiedRoots[f.RootID] {
+			n.mu.Unlock()
+			n.processVerifiedChunk(f)
+			continue
+		}
+		if !n.NoDosGate {
+			if n.bannedPeers[job.conn] || n.rootCount[key] >= RMaxRoots || n.untrInvalid.Load() >= UntrBudget {
+				n.mu.Unlock()
+				n.sigDropped.Add(1)
+				continue
+			}
+		}
+		n.mu.Unlock()
+
+		// Calibrated 1,000 us leanXMSS header verification on 4-core validator pool
+		time.Sleep(1 * time.Millisecond)
+		n.sigVerifies.Add(1)
+		n.sigVerifyUs.Add(1000)
+
+		if f.SigValid == 0 {
+			if !n.NoDosGate {
+				n.untrInvalid.Add(1)
+				n.mu.Lock()
+				n.bannedPeers[job.conn] = true
+				n.mu.Unlock()
+				_ = job.conn.CloseWithError(1, "invalid_sig")
+			}
+			continue
+		}
+
+		n.mu.Lock()
+		if !n.verifiedRoots[f.RootID] {
+			if !n.NoDosGate && n.rootCount[key] >= RMaxRoots {
+				n.mu.Unlock()
+				n.sigDropped.Add(1)
+				continue
+			}
+			n.verifiedRoots[f.RootID] = true
+			n.rootCount[key]++
+			n.sendNs[f.RootID] = f.SendNs
+			n.slotOf[f.RootID] = f.Slot
+			n.aggOf[f.RootID] = f.AggID
+		}
+		n.mu.Unlock()
+
+		n.processVerifiedChunk(f)
 	}
 }
 
@@ -150,18 +235,20 @@ func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Conn
 	start := (int(n.ID) + int(chunkIdx)) % len(n.peers)
 	out := make([]quic.Connection, 0, fanout)
 	for i := 0; i < fanout; i++ {
-		out = append(out, n.peers[(start+i)%len(n.peers)])
+		p := n.peers[(start+i)%len(n.peers)]
+		if !n.bannedPeers[p] {
+			out = append(out, p)
+		}
 	}
 	return out
 }
 
 func (n *RelayNode) armRepairTimer(rootID [32]byte) {
-	if n.ByzWithhold {
+	if n.ByzWithhold || n.SybilFlood {
 		return
 	}
 	go func() {
 		for attempt := 0; attempt < 6; attempt++ {
-			// Adaptive grace period scaled by concurrent undecoded roots to prevent repair storms
 			n.mu.Lock()
 			activeRoots := 0
 			for r := range n.verifiedRoots {
@@ -188,7 +275,12 @@ func (n *RelayNode) armRepairTimer(rootID [32]byte) {
 			for idx := range n.chunks[rootID] {
 				haveMask |= (1 << idx)
 			}
-			peersCopy := append([]quic.Connection(nil), n.peers...)
+			peersCopy := make([]quic.Connection, 0, len(n.peers))
+			for _, p := range n.peers {
+				if !n.bannedPeers[p] {
+					peersCopy = append(peersCopy, p)
+				}
+			}
 			n.mu.Unlock()
 
 			if len(peersCopy) == 0 {
@@ -204,11 +296,11 @@ func (n *RelayNode) armRepairTimer(rootID [32]byte) {
 }
 
 func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMask uint32) {
-	if n.ByzWithhold {
+	if n.ByzWithhold || n.SybilFlood {
 		return
 	}
 	n.mu.Lock()
-	if n.rejectedRoots[rootID] || n.repairServed[rootID] >= MaxRepairPerRoot {
+	if n.bannedPeers[conn] || n.rejectedRoots[rootID] || n.repairServed[rootID] >= MaxRepairPerRoot {
 		n.mu.Unlock()
 		return
 	}
@@ -231,6 +323,7 @@ func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMas
 				ChunkIdx: idx,
 				Height:   0,
 				SendNs:   n.sendNs[rootID],
+				SigValid: 1,
 				Payload:  data,
 			})
 			if len(toSend) >= budget {
@@ -249,32 +342,48 @@ func (n *RelayNode) handlePullReq(conn quic.Connection, rootID [32]byte, haveMas
 	}
 }
 
-func (n *RelayNode) handleChunk(f ChunkFrame) {
-	// Mandatory chunk-length check and H <= MaxPushHeight bound
+func (n *RelayNode) handleChunk(conn quic.Connection, f ChunkFrame) {
 	if len(f.Payload) != ChunkSize || f.Height > MaxPushHeight {
 		return
 	}
-	if n.ByzWithhold {
+	if n.ByzWithhold || n.SybilFlood {
 		return
 	}
+
+	key := (f.Slot << 32) | uint64(f.AggID)
+	n.mu.Lock()
+	if n.rejectedRoots[f.RootID] {
+		n.mu.Unlock()
+		return
+	}
+	if n.verifiedRoots[f.RootID] {
+		n.mu.Unlock()
+		n.processVerifiedChunk(f)
+		return
+	}
+	if !n.NoDosGate {
+		if n.bannedPeers[conn] || n.rootCount[key] >= RMaxRoots || n.untrInvalid.Load() >= UntrBudget {
+			n.mu.Unlock()
+			n.sigDropped.Add(1)
+			return
+		}
+	}
+	n.mu.Unlock()
+
+	select {
+	case n.verifCh <- verifJob{conn: conn, frame: f}:
+	default:
+		n.sigDropped.Add(1)
+	}
+}
+
+func (n *RelayNode) processVerifiedChunk(f ChunkFrame) {
 	_ = n.verifyLeaf(f.Payload)
 
 	n.mu.Lock()
 	if n.rejectedRoots[f.RootID] {
 		n.mu.Unlock()
 		return
-	}
-	if !n.verifiedRoots[f.RootID] {
-		key := (f.Slot << 32) | uint64(f.AggID)
-		if n.rootCount[key] >= RMaxRoots {
-			n.mu.Unlock()
-			return
-		}
-		n.verifiedRoots[f.RootID] = true
-		n.rootCount[key]++
-		n.sendNs[f.RootID] = f.SendNs
-		n.slotOf[f.RootID] = f.Slot
-		n.aggOf[f.RootID] = f.AggID
 	}
 	if !n.repairArmed[f.RootID] {
 		n.repairArmed[f.RootID] = true
@@ -291,8 +400,6 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 		isNewChunk = true
 	}
 
-	// Single-fire forwarding guard: H=0 buffers without marking forwarded;
-	// first arrival with 0 < H <= MaxPushHeight forwards exactly once (blocks ascending-H replay).
 	shouldForward := false
 	if f.Height > 0 && !n.forwarded[f.RootID][f.ChunkIdx] {
 		n.forwarded[f.RootID][f.ChunkIdx] = true
@@ -345,7 +452,7 @@ func (n *RelayNode) handleChunk(f ChunkFrame) {
 }
 
 func (n *RelayNode) handleFullProof(rootID [32]byte, slot uint64, aggID uint32, sendNs int64, payload []byte) {
-	if n.ByzWithhold {
+	if n.ByzWithhold || n.SybilFlood {
 		return
 	}
 	n.mu.Lock()
@@ -381,7 +488,7 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 		}
 		switch tbuf[0] {
 		case MsgChunk:
-			hdr := make([]byte, 58)
+			hdr := make([]byte, 59)
 			if _, err := io.ReadFull(s, hdr); err != nil {
 				continue
 			}
@@ -393,11 +500,12 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 			f.Height = hdr[45]
 			f.SendNs = int64(binary.BigEndian.Uint64(hdr[46:54]))
 			plen := binary.BigEndian.Uint32(hdr[54:58])
+			f.SigValid = hdr[58]
 			f.Payload = make([]byte, plen)
 			if _, err := io.ReadFull(s, f.Payload); err != nil {
 				continue
 			}
-			n.handleChunk(f)
+			n.handleChunk(c, f)
 
 		case MsgPullReq:
 			req := make([]byte, 36)
@@ -435,7 +543,7 @@ func (n *RelayNode) sendChunk(conn quic.Connection, f ChunkFrame) {
 		return
 	}
 	defer stream.Close()
-	hdr := make([]byte, 59)
+	hdr := make([]byte, 60)
 	hdr[0] = MsgChunk
 	copy(hdr[1:33], f.RootID[:])
 	binary.BigEndian.PutUint64(hdr[33:41], f.Slot)
@@ -444,6 +552,7 @@ func (n *RelayNode) sendChunk(conn quic.Connection, f ChunkFrame) {
 	hdr[46] = f.Height
 	binary.BigEndian.PutUint64(hdr[47:55], uint64(f.SendNs))
 	binary.BigEndian.PutUint32(hdr[55:59], uint32(len(f.Payload)))
+	hdr[59] = f.SigValid
 	w1, _ := stream.Write(hdr)
 	w2, _ := stream.Write(f.Payload)
 	n.egressBytes.Add(uint64(w1 + w2))
@@ -498,15 +607,19 @@ func main() {
 	peersFlag := flag.String("peers", "", "comma-separated peer host:port list")
 	isOrigin := flag.Bool("origin", false, "originate 256 KiB proof broadcast")
 	isDC := flag.Bool("dc", false, "datacenter relay tier (1 Gbps)")
+	isVictim := flag.Bool("victim", false, "victim DC relay targeted by Sybil flood")
 	byzWithhold := flag.Bool("byz-withhold", false, "Byzantine withholding node")
+	sybilFlood := flag.Bool("sybil-flood", false, "Sybil distinct-root flooder")
+	noDosGate := flag.Bool("no-dos-gate", false, "disable Stage-1 DoS admission gate")
 	mode := flag.String("mode", "qcast", "qcast, gossipsub, or seacast")
 	proofs := flag.Int("proofs", 1, "number of concurrent 256 KiB proofs")
 	flag.Parse()
 
-	node := NewRelayNode(uint32(*id), *mode, *isDC, *byzWithhold)
+	node := NewRelayNode(uint32(*id), *mode, *isDC, *isVictim, *byzWithhold, *sybilFlood, *noDosGate)
 	tlsCfg := generateSelfSignedTLS()
 	qCfg := &quic.Config{
 		MaxIdleTimeout:          60 * time.Second,
+		MaxIncomingUniStreams:   100000,
 		DisablePathMTUDiscovery: true,
 	}
 
@@ -552,9 +665,47 @@ func main() {
 
 	go func() {
 		time.Sleep(15 * time.Second)
-		fmt.Printf("STATS node=%d mode=%s dc=%v egress_bytes=%d pull_sent=%d pull_served=%d\n",
-			node.ID, node.Mode, node.IsDC, node.egressBytes.Load(), node.pullSent.Load(), node.pullServed.Load())
+		fmt.Printf("STATS node=%d mode=%s dc=%v victim=%v egress_bytes=%d pull_sent=%d pull_served=%d sig_verifies=%d sig_dropped=%d sig_verify_us=%d\n",
+			node.ID, node.Mode, node.IsDC, node.IsVictim, node.egressBytes.Load(),
+			node.pullSent.Load(), node.pullServed.Load(),
+			node.sigVerifies.Load(), node.sigDropped.Load(), node.sigVerifyUs.Load())
 	}()
+
+	if *sybilFlood {
+		// Start flooding 0.5 s before origin broadcast (t=7.5s) for 2.5 s (~655 Mbps per victim DC node)
+		time.Sleep(3500 * time.Millisecond)
+		junk := make([]byte, ChunkSize)
+		_, _ = rand.Read(junk)
+		node.mu.Lock()
+		peersCopy := append([]quic.Connection(nil), node.peers...)
+		node.mu.Unlock()
+
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		deadline := time.Now().Add(2500 * time.Millisecond)
+		var seq uint64
+		for time.Now().Before(deadline) {
+			<-ticker.C
+			seq++
+			var fakeRoot [32]byte
+			binary.BigEndian.PutUint64(fakeRoot[0:8], uint64(node.ID))
+			binary.BigEndian.PutUint64(fakeRoot[8:16], seq)
+			f := ChunkFrame{
+				RootID:   fakeRoot,
+				Slot:     1,
+				AggID:    1,
+				ChunkIdx: 0,
+				Height:   1,
+				SendNs:   time.Now().UnixNano(),
+				SigValid: 0,
+				Payload:  junk,
+			}
+			for _, p := range peersCopy {
+				go node.sendChunk(p, f)
+			}
+		}
+		select {}
+	}
 
 	if *isOrigin {
 		time.Sleep(4 * time.Second)
@@ -598,7 +749,6 @@ func main() {
 				peersCopy := append([]quic.Connection(nil), node.peers...)
 				node.mu.Unlock()
 
-				// Spread origin chunks across 8 of D_origin=16 diverse peers to prevent origin eclipse
 				fan := 8
 				if fan > len(peersCopy) {
 					fan = len(peersCopy)
@@ -611,6 +761,7 @@ func main() {
 						ChunkIdx: uint8(j),
 						Height:   MaxPushHeight,
 						SendNs:   sendNs,
+						SigValid: 1,
 						Payload:  shards[j],
 					}
 					for i := 0; i < fan; i++ {
