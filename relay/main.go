@@ -55,6 +55,11 @@ type verifJob struct {
 	preDebit bool
 }
 
+type pendingItem struct {
+	conn  quic.Connection
+	frame ChunkFrame
+}
+
 type RelayNode struct {
 	ID             uint32
 	Mode           string
@@ -70,8 +75,11 @@ type RelayNode struct {
 	ParityShards   int
 	TotalShards    int
 	ChunkSize      int
+	paceSem        chan struct{}
 	mu             sync.Mutex
 	verifiedRoots  map[[32]byte]bool
+	inFlightRoots  map[[32]byte]bool
+	pendingChunks  map[[32]byte][]pendingItem
 	rejectedRoots  map[[32]byte]bool
 	bannedAgg      map[uint32]bool
 	bannedPeers    map[quic.Connection]bool
@@ -99,7 +107,7 @@ type RelayNode struct {
 	sigVerifyUs    atomic.Uint64
 }
 
-func NewRelayNode(id uint32, mode string, isDC, isVictim, isChurn, byz, sybil, sybilReconn, noDos bool, prefixID uint16) *RelayNode {
+func NewRelayNode(id uint32, mode string, isDC, isVictim, isChurn, byz, sybil, sybilReconn, noDos bool, prefixID uint16, upMbps int) *RelayNode {
 	dataShards, parityShards := 16, 4
 	if mode == "seacast" {
 		dataShards, parityShards = 17, 17
@@ -112,6 +120,15 @@ func NewRelayNode(id uint32, mode string, isDC, isVictim, isChurn, byz, sybil, s
 	enc, err := reedsolomon.New(dataShards, parityShards)
 	if err != nil {
 		log.Fatal(err)
+	}
+	var paceSem chan struct{}
+	if mode == "seacast" && upMbps > 0 {
+		windowBytes := (upMbps * 1000000 / 8) * 130 / 1000
+		slots := windowBytes / chunkSize
+		if slots < 1 {
+			slots = 1
+		}
+		paceSem = make(chan struct{}, slots)
 	}
 	n := &RelayNode{
 		ID:             id,
@@ -128,7 +145,10 @@ func NewRelayNode(id uint32, mode string, isDC, isVictim, isChurn, byz, sybil, s
 		ParityShards:   parityShards,
 		TotalShards:    totalShards,
 		ChunkSize:      chunkSize,
+		paceSem:        paceSem,
 		verifiedRoots:  make(map[[32]byte]bool),
+		inFlightRoots:  make(map[[32]byte]bool),
+		pendingChunks:  make(map[[32]byte][]pendingItem),
 		rejectedRoots:  make(map[[32]byte]bool),
 		bannedAgg:      make(map[uint32]bool),
 		bannedPeers:    make(map[quic.Connection]bool),
@@ -161,6 +181,8 @@ func (n *RelayNode) verifWorker() {
 
 		n.mu.Lock()
 		if n.rejectedRoots[f.RootID] || n.bannedAgg[f.AggID] {
+			delete(n.inFlightRoots, f.RootID)
+			delete(n.pendingChunks, f.RootID)
 			if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
 				n.prefixInvalid[f.PrefixID]--
 			}
@@ -168,14 +190,22 @@ func (n *RelayNode) verifWorker() {
 			continue
 		}
 		if n.verifiedRoots[f.RootID] {
+			delete(n.inFlightRoots, f.RootID)
+			queued := n.pendingChunks[f.RootID]
+			delete(n.pendingChunks, f.RootID)
 			if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
 				n.prefixInvalid[f.PrefixID]--
 			}
 			n.mu.Unlock()
 			n.processVerifiedChunk(job.conn, f)
+			for _, item := range queued {
+				n.processVerifiedChunk(item.conn, item.frame)
+			}
 			continue
 		}
 		if !n.NoDosGate && (n.bannedPeers[job.conn] || n.rootCount[key] >= RMaxRoots) {
+			delete(n.inFlightRoots, f.RootID)
+			delete(n.pendingChunks, f.RootID)
 			if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
 				n.prefixInvalid[f.PrefixID]--
 			}
@@ -185,22 +215,28 @@ func (n *RelayNode) verifWorker() {
 		}
 		n.mu.Unlock()
 
-		// Calibrated 1,000 us leanXMSS header verification on 4-core validator pool
 		time.Sleep(1 * time.Millisecond)
 		n.sigVerifies.Add(1)
 		n.sigVerifyUs.Add(1000)
 
 		if f.SigValid == 0 {
+			n.mu.Lock()
+			delete(n.inFlightRoots, f.RootID)
+			delete(n.pendingChunks, f.RootID)
 			if !n.NoDosGate {
-				n.mu.Lock()
 				n.bannedPeers[job.conn] = true
-				n.mu.Unlock()
+			}
+			n.mu.Unlock()
+			if !n.NoDosGate {
 				_ = job.conn.CloseWithError(1, "invalid_sig")
 			}
 			continue
 		}
 
 		n.mu.Lock()
+		delete(n.inFlightRoots, f.RootID)
+		queued := n.pendingChunks[f.RootID]
+		delete(n.pendingChunks, f.RootID)
 		if job.preDebit && n.prefixInvalid[f.PrefixID] > 0 {
 			n.prefixInvalid[f.PrefixID]--
 		}
@@ -219,6 +255,9 @@ func (n *RelayNode) verifWorker() {
 		n.mu.Unlock()
 
 		n.processVerifiedChunk(job.conn, f)
+		for _, item := range queued {
+			n.processVerifiedChunk(item.conn, item.frame)
+		}
 	}
 }
 
@@ -257,7 +296,7 @@ func (n *RelayNode) selectTreeChildren(chunkIdx uint8, height uint8) []quic.Conn
 	fanout := 1
 	if n.Mode == "seacast" {
 		if n.IsDC {
-			fanout = 6
+			fanout = 4
 		} else {
 			fanout = 2
 		}
@@ -401,6 +440,13 @@ func (n *RelayNode) handleChunk(conn quic.Connection, f ChunkFrame) {
 		n.processVerifiedChunk(conn, f)
 		return
 	}
+	if n.inFlightRoots[f.RootID] {
+		if len(n.pendingChunks[f.RootID]) < n.TotalShards {
+			n.pendingChunks[f.RootID] = append(n.pendingChunks[f.RootID], pendingItem{conn: conn, frame: f})
+		}
+		n.mu.Unlock()
+		return
+	}
 	preDebit := false
 	if !n.NoDosGate {
 		if n.bannedPeers[conn] || n.rootCount[key] >= RMaxRoots || n.prefixInvalid[f.PrefixID] >= UntrBudgetPerPrefix {
@@ -411,18 +457,19 @@ func (n *RelayNode) handleChunk(conn quic.Connection, f ChunkFrame) {
 		n.prefixInvalid[f.PrefixID]++
 		preDebit = true
 	}
+	n.inFlightRoots[f.RootID] = true
 	n.mu.Unlock()
 
 	select {
 	case n.verifCh <- verifJob{conn: conn, frame: f, preDebit: preDebit}:
 	default:
-		if preDebit {
-			n.mu.Lock()
-			if n.prefixInvalid[f.PrefixID] > 0 {
-				n.prefixInvalid[f.PrefixID]--
-			}
-			n.mu.Unlock()
+		n.mu.Lock()
+		delete(n.inFlightRoots, f.RootID)
+		delete(n.pendingChunks, f.RootID)
+		if preDebit && n.prefixInvalid[f.PrefixID] > 0 {
+			n.prefixInvalid[f.PrefixID]--
 		}
+		n.mu.Unlock()
 		n.sigDropped.Add(1)
 	}
 }
@@ -453,7 +500,6 @@ func (n *RelayNode) processVerifiedChunk(conn quic.Connection, f ChunkFrame) {
 		n.fwdSenders[f.RootID][f.ChunkIdx] = make(map[quic.Connection]bool)
 	}
 
-	// Per-sender ascending-H check: disconnect any peer sending strictly higher H on a duplicate (root, j)
 	if prevH, seen := n.peerChunkH[f.RootID][f.ChunkIdx][conn]; seen && f.Height > prevH {
 		n.bannedPeers[conn] = true
 		n.mu.Unlock()
@@ -468,10 +514,9 @@ func (n *RelayNode) processVerifiedChunk(conn quic.Connection, f ChunkFrame) {
 		isNewChunk = true
 	}
 
-	// Distinct-sender bounded re-forward: closes two-step H=1 -> H=2 single-peer blackhole
 	shouldForward := false
-	if f.Height > 0 && f.Height > n.maxFwdH[f.RootID][f.ChunkIdx] &&
-		n.fwdCount[f.RootID][f.ChunkIdx] < 2 && !n.fwdSenders[f.RootID][f.ChunkIdx][conn] {
+	if f.Height > 0 && !n.decoded[f.RootID] && f.Height > n.maxFwdH[f.RootID][f.ChunkIdx] &&
+		n.fwdCount[f.RootID][f.ChunkIdx] < MaxPushHeight && !n.fwdSenders[f.RootID][f.ChunkIdx][conn] {
 		n.maxFwdH[f.RootID][f.ChunkIdx] = f.Height
 		n.fwdCount[f.RootID][f.ChunkIdx]++
 		n.fwdSenders[f.RootID][f.ChunkIdx][conn] = true
@@ -621,6 +666,10 @@ func (n *RelayNode) serveConn(c quic.Connection) {
 }
 
 func (n *RelayNode) sendChunk(conn quic.Connection, f ChunkFrame) {
+	if n.paceSem != nil {
+		n.paceSem <- struct{}{}
+		defer func() { <-n.paceSem }()
+	}
 	stream, err := conn.OpenUniStreamSync(context.Background())
 	if err != nil {
 		return
@@ -702,9 +751,10 @@ func main() {
 	proofs := flag.Int("proofs", 1, "number of 256 KiB proofs")
 	staggerBatch := flag.Int("stagger-batch", 0, "proofs emitted per staggered wave")
 	staggerMs := flag.Int("stagger-ms", 0, "delay in ms between staggered waves")
+	upMbps := flag.Int("up-mbps", 25, "uplink bandwidth in Mbps for SEACAST 130 ms pacing window")
 	flag.Parse()
 
-	node := NewRelayNode(uint32(*id), *mode, *isDC, *isVictim, *isChurn, *byzWithhold, *sybilFlood, *sybilReconn, *noDosGate, uint16(*prefixID))
+	node := NewRelayNode(uint32(*id), *mode, *isDC, *isVictim, *isChurn, *byzWithhold, *sybilFlood, *sybilReconn, *noDosGate, uint16(*prefixID), *upMbps)
 	tlsCfg := generateSelfSignedTLS()
 	qCfg := &quic.Config{
 		MaxIdleTimeout:          60 * time.Second,
@@ -878,7 +928,7 @@ func main() {
 				for j := 0; j < node.TotalShards; j++ {
 					node.chunks[rootID][uint8(j)] = shards[j]
 					node.maxFwdH[rootID][uint8(j)] = MaxPushHeight
-					node.fwdCount[rootID][uint8(j)] = 2
+					node.fwdCount[rootID][uint8(j)] = MaxPushHeight
 				}
 				node.decoded[rootID] = true
 				peersCopy := append([]quic.Connection(nil), node.peers...)
