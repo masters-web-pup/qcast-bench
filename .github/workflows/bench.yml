@@ -6,9 +6,9 @@ on:
     branches: [ main ]
 
 jobs:
-  shadow_step1_toctou_and_seacast:
+  shadow_patched_asym_and_inflight:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
@@ -17,7 +17,7 @@ jobs:
         with:
           go-version: '1.24'
 
-      - name: Install Shadow
+      - name: Install Shadow (post-PR #3699 main)
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -26,7 +26,7 @@ jobs:
             pkg-config libclang-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           export PATH="$HOME/.cargo/bin:$PATH"
-          git clone --depth 1 --branch v3.3.0 https://github.com/shadow/shadow.git /tmp/shadow
+          git clone --depth 1 https://github.com/shadow/shadow.git /tmp/shadow
           cd /tmp/shadow
           ./setup build --clean --jobs $(nproc)
           ./setup install
@@ -38,48 +38,49 @@ jobs:
           go mod tidy
           go build -o qcast-relay main.go
 
-      - name: Run 5-Seed TOCTOU-Fixed Reconnecting-Sybil Shadow DoS
+      - name: Run 5-Seed InFlightRoots-Fixed Sybil DoS (Exact 5 & 21 Ceilings)
         working-directory: relay
         run: |
           mkdir -p ../results
           for SEED in 42 43 44 45 46; do
-            # Same-/24 (expect exact 5.0 verifies: 1*4 + 1 honest)
-            TAG="sybil_toctou_1pref_gate_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs 1 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes 1 --honest-churn 5 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            # Multi-/24 (expect exact 21.0 verifies: 5*4 + 1 honest)
-            TAG="sybil_toctou_5pref_gate_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --proofs 1 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes 5 --honest-churn 5 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-
-      - name: Run 5-Seed Multi-Proof SEACAST RS(34,17) in Shadow (4p sync & 8p staggered)
-        working-directory: relay
-        run: |
-          for BW in 25 15; do
-            for SEED in 42 43 44 45 46; do
-              # SEACAST 4p sync
-              TAG="seacast_${BW}mbps_4p_sync_s${SEED}"
+            for PREF in 1 5; do
+              TAG="sybil_inflight_${PREF}pref_gate_s${SEED}"
               rm -rf shadow.data
-              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode seacast --home-bw $BW --proofs 4 --seed $SEED --out shadow.yaml
-              shadow --progress false --parallelism 4 shadow.yaml
-              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-              # SEACAST 8p staggered (2x750ms)
-              TAG="seacast_${BW}mbps_8p_stagger2x750_s${SEED}"
-              rm -rf shadow.data
-              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode seacast --home-bw $BW --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
+              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes $PREF --honest-churn 5 --seed $SEED --out shadow.yaml
               shadow --progress false --parallelism 4 shadow.yaml
               python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
             done
           done
 
+      - name: Run 5-Seed Asymmetric (50/25M & 30/15M) Q-Cast vs Rate-Controlled SEACAST
+        working-directory: relay
+        run: |
+          for MODE in qcast seacast; do
+            for SEED in 42 43 44 45 46; do
+              TAG="asym_${MODE}_50_25_1p_xatu_s${SEED}"
+              rm -rf shadow.data
+              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode $MODE --home-bw 25 --home-down-bw 50 --proofs 1 --xatu-rtt --seed $SEED --out shadow.yaml
+              shadow --progress false --parallelism 4 shadow.yaml
+              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+
+              for BW in 25 15; do
+                DOWN=$((BW * 2))
+                TAG="asym_${MODE}_${DOWN}_${BW}_4p_sync_s${SEED}"
+                rm -rf shadow.data
+                python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode $MODE --home-bw $BW --home-down-bw $DOWN --proofs 4 --seed $SEED --out shadow.yaml
+                shadow --progress false --parallelism 4 shadow.yaml
+                python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+
+                TAG="asym_${MODE}_${DOWN}_${BW}_8p_stag_s${SEED}"
+                rm -rf shadow.data
+                python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode $MODE --home-bw $BW --home-down-bw $DOWN --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
+                shadow --progress false --parallelism 4 shadow.yaml
+                python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+              done
+            done
+          done
+
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-results-step1-final
+          name: relay-results-patched-asym
           path: results/
