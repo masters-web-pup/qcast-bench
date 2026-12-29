@@ -6,9 +6,13 @@ on:
     branches: [ main ]
 
 jobs:
-  shadow_patched_asym_and_inflight:
+  shadow_p1_10seed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ xatu_byz, sync4p, stag8p_qcast_sybil, stag8p_seacast ]
     steps:
       - uses: actions/checkout@v4
 
@@ -38,49 +42,109 @@ jobs:
           go mod tidy
           go build -o qcast-relay main.go
 
-      - name: Run 5-Seed InFlightRoots-Fixed Sybil DoS (Exact 5 & 21 Ceilings)
+      - name: Run shard xatu_byz
+        if: matrix.shard == 'xatu_byz'
         working-directory: relay
         run: |
           mkdir -p ../results
-          for SEED in 42 43 44 45 46; do
-            for PREF in 1 5; do
-              TAG="sybil_inflight_${PREF}pref_gate_s${SEED}"
-              rm -rf shadow.data
-              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes $PREF --honest-churn 5 --seed $SEED --out shadow.yaml
-              shadow --progress false --parallelism 4 shadow.yaml
-              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-            done
-          done
-
-      - name: Run 5-Seed Asymmetric (50/25M & 30/15M) Q-Cast vs Rate-Controlled SEACAST
-        working-directory: relay
-        run: |
-          for MODE in qcast seacast; do
-            for SEED in 42 43 44 45 46; do
-              TAG="asym_${MODE}_50_25_1p_xatu_s${SEED}"
+          for SEED in 42 43 44 45 46 47 48 49 50 51; do
+            for MODE in qcast seacast gossipsub; do
+              TAG="p1_${MODE}_50_25_1p_xatu_s${SEED}"
               rm -rf shadow.data
               python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode $MODE --home-bw 25 --home-down-bw 50 --proofs 1 --xatu-rtt --seed $SEED --out shadow.yaml
               shadow --progress false --parallelism 4 shadow.yaml
               python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+            done
 
+            TAG="p1_qcast_50_25_1p_byz33_s${SEED}"
+            rm -rf shadow.data
+            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --byz-pct 0.33 --seed $SEED --out shadow.yaml
+            shadow --progress false --parallelism 4 shadow.yaml
+            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+          done
+
+      - name: Run shard sync4p
+        if: matrix.shard == 'sync4p'
+        working-directory: relay
+        run: |
+          mkdir -p ../results
+          for SEED in 42 43 44 45 46 47 48 49 50 51; do
+            for MODE in qcast seacast; do
               for BW in 25 15; do
                 DOWN=$((BW * 2))
-                TAG="asym_${MODE}_${DOWN}_${BW}_4p_sync_s${SEED}"
+                TAG="p1_${MODE}_${DOWN}_${BW}_4p_sync_s${SEED}"
                 rm -rf shadow.data
                 python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode $MODE --home-bw $BW --home-down-bw $DOWN --proofs 4 --seed $SEED --out shadow.yaml
-                shadow --progress false --parallelism 4 shadow.yaml
-                python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-                TAG="asym_${MODE}_${DOWN}_${BW}_8p_stag_s${SEED}"
-                rm -rf shadow.data
-                python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode $MODE --home-bw $BW --home-down-bw $DOWN --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
                 shadow --progress false --parallelism 4 shadow.yaml
                 python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
               done
             done
           done
 
+      - name: Run shard stag8p_qcast_sybil
+        if: matrix.shard == 'stag8p_qcast_sybil'
+        working-directory: relay
+        run: |
+          mkdir -p ../results
+          for SEED in 42 43 44 45 46 47 48 49 50 51; do
+            for BW in 25 15; do
+              DOWN=$((BW * 2))
+              TAG="p1_qcast_${DOWN}_${BW}_8p_stag_s${SEED}"
+              rm -rf shadow.data
+              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw $BW --home-down-bw $DOWN --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
+              shadow --progress false --parallelism 4 shadow.yaml
+              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+            done
+          done
+
+          for SEED in 42 43 44 45 46; do
+            for PREF in 1 5; do
+              TAG="p1_sybil_${PREF}pref_gate_s${SEED}"
+              rm -rf shadow.data
+              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes $PREF --honest-churn 5 --seed $SEED --out shadow.yaml
+              shadow --progress false --parallelism 4 shadow.yaml
+              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+            done
+
+            TAG="p1_sybil_5pref_nogate_s${SEED}"
+            rm -rf shadow.data
+            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes 5 --honest-churn 5 --no-dos-gate --seed $SEED --out shadow.yaml
+            shadow --progress false --parallelism 4 shadow.yaml
+            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+          done
+
+      - name: Run shard stag8p_seacast
+        if: matrix.shard == 'stag8p_seacast'
+        working-directory: relay
+        run: |
+          mkdir -p ../results
+          for SEED in 42 43 44 45 46 47 48 49 50 51; do
+            for BW in 25 15; do
+              DOWN=$((BW * 2))
+              TAG="p1_seacast_${DOWN}_${BW}_8p_stag_s${SEED}"
+              rm -rf shadow.data
+              python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode seacast --home-bw $BW --home-down-bw $DOWN --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
+              shadow --progress false --parallelism 4 shadow.yaml
+              python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
+            done
+          done
+
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-results-patched-asym
+          name: p1-shard-${{ matrix.shard }}
           path: results/
+
+  merge_p1_results:
+    needs: shadow_p1_10seed
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: p1-shard-*
+          path: all-results
+          merge-multiple: true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-results-p1-10seed
+          path: all-results/
