@@ -181,13 +181,18 @@ static int run_client_one(SSL_CTX *ctx, const struct sockaddr_in *sa, int use_se
     return 0;
 }
 
-static int run_client(const char *srv_ip, int port, int trials, int resumed) {
+static int run_client(const char *srv_ip, int port, const char *cert_path, int trials, int resumed) {
     SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
     if (!ctx) {
         ERR_print_errors_fp(stderr);
         return 1;
     }
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    if (SSL_CTX_load_verify_locations(ctx, cert_path, NULL) != 1) {
+        ERR_print_errors_fp(stderr);
+        SSL_CTX_free(ctx);
+        return 1;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
     SSL_CTX_sess_set_new_cb(ctx, new_sess_cb);
 
@@ -237,8 +242,8 @@ int main(int argc, char **argv) {
         return run_server(argv[2], atoi(argv[3]), argv[4], argv[5],
                           atoi(argv[6]), atoi(argv[7]));
     }
-    if (strcmp(argv[1], "client") == 0 && argc == 6) {
-        return run_client(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
+    if (strcmp(argv[1], "client") == 0 && argc == 7) {
+        return run_client(argv[2], atoi(argv[3]), argv[4], atoi(argv[5]), atoi(argv[6]));
     }
     return 1;
 }
