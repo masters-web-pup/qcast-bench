@@ -3,12 +3,10 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -44,36 +42,22 @@ static void rapid_close(SSL *ssl) {
     SSL_SHUTDOWN_EX_ARGS sargs;
     memset(&sargs, 0, sizeof(sargs));
     SSL_shutdown_ex(ssl, SSL_SHUTDOWN_FLAG_RAPID | SSL_SHUTDOWN_FLAG_NO_BLOCK, &sargs, sizeof(sargs));
-    SSL_handle_events(ssl);
-}
-
-static void wait_poll(SSL *ssl, int fd, int rem_ms) {
-    struct timeval tv;
-    int is_inf = 0;
-    int wait_ms = rem_ms;
-    if (SSL_get_event_timeout(ssl, &tv, &is_inf) == 1 && !is_inf) {
-        long tv_ms = tv.tv_sec * 1000L + (tv.tv_usec + 999L) / 1000L;
-        if (tv_ms < wait_ms) wait_ms = (int)tv_ms;
-    }
-    if (wait_ms < 1) wait_ms = 1;
-    if (wait_ms > 50) wait_ms = 50;
-    struct pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = 0;
-    if (SSL_net_read_desired(ssl)) pfd.events |= POLLIN;
-    if (SSL_net_write_desired(ssl)) pfd.events |= POLLOUT;
-    if (pfd.events == 0) pfd.events = POLLIN;
-    poll(&pfd, 1, wait_ms);
-    SSL_handle_events(ssl);
 }
 
 static int run_server(const char *bind_ip, int port, const char *cert_path,
-                      const char *key_path, int noval, int num_accepts, int need_warmup) {
+                      const char *key_path, int noval, int need_warmup) {
     SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_server_method());
-    if (!ctx) return 1;
-    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) <= 0) return 2;
-    if (SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) <= 0) return 3;
-    if (!SSL_CTX_check_private_key(ctx)) return 4;
+    if (!ctx) {
+        ERR_print_errors_fp(stderr);
+        return 1;
+    }
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_path) <= 0 ||
+        SSL_CTX_use_PrivateKey_file(ctx, key_path, SSL_FILETYPE_PEM) <= 0 ||
+        !SSL_CTX_check_private_key(ctx)) {
+        ERR_print_errors_fp(stderr);
+        SSL_CTX_free(ctx);
+        return 2;
+    }
     SSL_CTX_set_alpn_select_cb(ctx, alpn_select_cb, NULL);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
     SSL_CTX_set_session_id_context(ctx, (const unsigned char *)"qcast", 5);
@@ -97,37 +81,36 @@ static int run_server(const char *bind_ip, int port, const char *cert_path,
     (void)noval;
 #endif
     SSL *listener = SSL_new_listener(ctx, flags);
-    if (!listener) return 7;
+    if (!listener) {
+        ERR_print_errors_fp(stderr);
+        return 7;
+    }
     BIO *bio = BIO_new_dgram(fd, BIO_CLOSE);
     SSL_set_bio(listener, bio, bio);
     SSL_set_blocking_mode(listener, 1);
-    if (!SSL_listen(listener)) return 8;
+    if (!SSL_listen(listener)) {
+        ERR_print_errors_fp(stderr);
+        return 8;
+    }
 
     printf("READY\n");
     fflush(stdout);
 
-    for (int i = 0; i < num_accepts; i++) {
+    int accepted = 0;
+    for (;;) {
         SSL *conn = SSL_accept_connection(listener, 0);
-        if (!conn) continue;
-        SSL_set_blocking_mode(conn, 0);
-        if (i == 0 && need_warmup) {
-            unsigned char b = 1;
-            SSL_write(conn, &b, 1);
-            SSL_handle_events(conn);
-            struct timespec w0, w1;
-            clock_gettime(CLOCK_MONOTONIC, &w0);
-            for (;;) {
-                unsigned char ack = 0;
-                int r = SSL_read(conn, &ack, 1);
-                if (r > 0) break;
-                int err = SSL_get_error(conn, r);
-                if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
-                clock_gettime(CLOCK_MONOTONIC, &w1);
-                int rem = 3000 - (int)elapsed_ms(w0, w1);
-                if (rem <= 0) break;
-                wait_poll(conn, fd, rem);
-            }
+        if (!conn) {
+            ERR_print_errors_fp(stderr);
+            continue;
         }
+        SSL_set_blocking_mode(conn, 1);
+        if (accepted == 0 && need_warmup) {
+            unsigned char b = 0x5A;
+            unsigned char ack = 0;
+            SSL_write(conn, &b, 1);
+            SSL_read(conn, &ack, 1);
+        }
+        accepted++;
         rapid_close(conn);
         SSL_free(conn);
     }
@@ -159,69 +142,32 @@ static int run_client_one(SSL_CTX *ctx, const struct sockaddr_in *sa, int use_se
 
     SSL_set_tlsext_host_name(ssl, "localhost");
     SSL_set_alpn_protos(ssl, kAlpnWire, sizeof(kAlpnWire));
-    SSL_set_blocking_mode(ssl, 0);
+    SSL_set_blocking_mode(ssl, 1);
     if (use_sess && g_saved_sess != NULL) {
         SSL_set_session(ssl, g_saved_sess);
     }
 
-    struct timespec t0, t1, now;
+    struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    int connected = 0;
-    for (;;) {
-        int rc = SSL_connect(ssl);
-        if (rc == 1) {
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            connected = 1;
-            break;
-        }
-        int err = SSL_get_error(ssl, rc);
-        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
-            break;
-        }
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        int rem = 10000 - (int)elapsed_ms(t0, now);
-        if (rem <= 0) break;
-        wait_poll(ssl, fd, rem);
-    }
-    if (!connected) {
+    int rc = SSL_connect(ssl);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (rc != 1) {
+        ERR_print_errors_fp(stderr);
         SSL_free(ssl);
         return 4;
     }
     *ms_out = elapsed_ms(t0, t1);
     *reused_out = SSL_session_reused(ssl);
 
-    struct timespec d0, d1;
-    clock_gettime(CLOCK_MONOTONIC, &d0);
     if (read_ticket) {
-        for (;;) {
-            unsigned char buf[16];
-            int r = SSL_read(ssl, buf, sizeof(buf));
-            if (r > 0) {
-                unsigned char ack = 1;
-                SSL_write(ssl, &ack, 1);
-                SSL_handle_events(ssl);
-                break;
-            }
-            int err = SSL_get_error(ssl, r);
-            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
-            clock_gettime(CLOCK_MONOTONIC, &d1);
-            int rem = 5000 - (int)elapsed_ms(d0, d1);
-            if (rem <= 0) break;
-            wait_poll(ssl, fd, rem);
+        unsigned char buf[16];
+        unsigned char ack = 0xA5;
+        SSL_read(ssl, buf, 1);
+        for (int k = 0; k < 20 && g_saved_sess == NULL; k++) {
+            SSL_handle_events(ssl);
+            usleep(5000);
         }
-    } else {
-        for (;;) {
-            unsigned char buf[16];
-            int r = SSL_read(ssl, buf, sizeof(buf));
-            if (r <= 0) {
-                int err = SSL_get_error(ssl, r);
-                if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
-            }
-            clock_gettime(CLOCK_MONOTONIC, &d1);
-            int rem = 1500 - (int)elapsed_ms(d0, d1);
-            if (rem <= 0) break;
-            wait_poll(ssl, fd, rem);
-        }
+        SSL_write(ssl, &ack, 1);
     }
 
     rapid_close(ssl);
@@ -231,7 +177,10 @@ static int run_client_one(SSL_CTX *ctx, const struct sockaddr_in *sa, int use_se
 
 static int run_client(const char *srv_ip, int port, int trials, int resumed) {
     SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
-    if (!ctx) return 1;
+    if (!ctx) {
+        ERR_print_errors_fp(stderr);
+        return 1;
+    }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
     SSL_CTX_sess_set_new_cb(ctx, new_sess_cb);
@@ -245,7 +194,16 @@ static int run_client(const char *srv_ip, int port, int trials, int resumed) {
     if (resumed) {
         double wms = 0.0;
         long wr = 0;
-        if (run_client_one(ctx, &sa, 0, 1, &wms, &wr) != 0) return 2;
+        if (run_client_one(ctx, &sa, 0, 1, &wms, &wr) != 0) {
+            fprintf(stderr, "warmup handshake failed\n");
+            SSL_CTX_free(ctx);
+            return 2;
+        }
+        if (g_saved_sess == NULL) {
+            fprintf(stderr, "warmup did not capture session ticket\n");
+            SSL_CTX_free(ctx);
+            return 3;
+        }
     }
 
     for (int i = 0; i < trials; i++) {
@@ -267,9 +225,9 @@ static int run_client(const char *srv_ip, int port, int trials, int resumed) {
 
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
-    if (strcmp(argv[1], "server") == 0 && argc == 9) {
+    if (strcmp(argv[1], "server") == 0 && argc == 8) {
         return run_server(argv[2], atoi(argv[3]), argv[4], argv[5],
-                          atoi(argv[6]), atoi(argv[7]), atoi(argv[8]));
+                          atoi(argv[6]), atoi(argv[7]));
     }
     if (strcmp(argv[1], "client") == 0 && argc == 6) {
         return run_client(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
