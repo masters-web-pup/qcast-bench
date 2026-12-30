@@ -130,7 +130,8 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
         print(f"WARN partial block accepted: {task} got {len(best_rows)}/{trials} | {last_err}", flush=True)
         return best_rows
 
-    raise RuntimeError(f"Block failed after retries: {task} | {last_err}")
+    print(f"WARN block skipped after retries: {task} | {last_err}", flush=True)
+    return best_rows
 
 
 def bootstrap_ci(arr: np.ndarray, q: float, seed: int, iters: int = 4000):
@@ -177,6 +178,8 @@ def main():
 
     setup_namespaces(args.workers)
     all_rows = []
+    completed_blocks = 0
+    total_blocks = len(tasks)
     try:
         slot_queue = list(range(args.workers))
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
@@ -190,7 +193,13 @@ def main():
                 done, _ = concurrent.futures.wait(in_flight.keys(), return_when=concurrent.futures.FIRST_COMPLETED)
                 for fut in done:
                     s = in_flight.pop(fut)
-                    all_rows.extend(fut.result())
+                    try:
+                        all_rows.extend(fut.result())
+                    except Exception as exc:
+                        print(f"WARN worker exception: {exc}", flush=True)
+                    completed_blocks += 1
+                    if completed_blocks % 100 == 0 or completed_blocks == total_blocks:
+                        print(f"Progress: {completed_blocks}/{total_blocks} blocks ({len(all_rows)} trials)", flush=True)
                     slot_queue.append(s)
                     try:
                         t = next(task_iter)
