@@ -1,4 +1,4 @@
-name: PathA_OpenSSL_357_Only
+name: PathA_OpenSSL_357_Resumed_Only
 
 on:
   workflow_dispatch:
@@ -6,16 +6,16 @@ on:
     branches: [ main ]
 
 jobs:
-  openssl_357_interleaved:
+  openssl_357_resumed:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential perl iproute2 python3 python3-numpy tshark
+          sudo apt-get install -y build-essential perl iproute2 python3 python3-numpy
 
       - name: Build OpenSSL 3.5.7
         run: |
@@ -26,50 +26,47 @@ jobs:
           sudo make install_sw install_ssldirs
           test -f /opt/openssl-3.5.7/ssl/openssl.cnf
 
-      - name: Capture host metadata and generate certs
+      - name: Generate certs
         working-directory: openssl_bench
         run: |
           mkdir -p certs ../openssl_results
-          lscpu > ../openssl_results/lscpu.txt
-          cat /proc/cpuinfo | head -n 40 > ../openssl_results/cpuinfo.txt
           export LD_LIBRARY_PATH=/opt/openssl-3.5.7/lib64:/opt/openssl-3.5.7/lib
-          /opt/openssl-3.5.7/bin/openssl version -a > ../openssl_results/openssl_version.txt
-          /opt/openssl-3.5.7/bin/openssl req -x509 -newkey ED25519 -nodes -keyout certs/ed25519_key.pem -out certs/ed25519_cert.pem -days 1 -subj "/CN=localhost"
           /opt/openssl-3.5.7/bin/openssl req -x509 -newkey ML-DSA-44 -nodes -keyout certs/mldsa44_key.pem -out certs/mldsa44_cert.pem -days 1 -subj "/CN=localhost"
           /opt/openssl-3.5.7/bin/openssl req -x509 -newkey ML-DSA-65 -nodes -keyout certs/mldsa65_key.pem -out certs/mldsa65_cert.pem -days 1 -subj "/CN=localhost"
 
-      - name: Compile OpenSSL 3.5.7 harnesses
+      - name: Compile OpenSSL 3.5.7 harness
         working-directory: openssl_bench
         run: |
           LIB_DIR=/opt/openssl-3.5.7/lib64
           if [ ! -d "$LIB_DIR" ]; then LIB_DIR=/opt/openssl-3.5.7/lib; fi
           echo "OPENSSL_LIBDIR=$LIB_DIR" >> $GITHUB_ENV
           gcc -O2 -I/opt/openssl-3.5.7/include bench_quic_357.c -L$LIB_DIR -Wl,-rpath,$LIB_DIR -lssl -lcrypto -o bench_quic_357
-          gcc -O2 -I/opt/openssl-3.5.7/include bench_mldsa_357.c -L$LIB_DIR -Wl,-rpath,$LIB_DIR -lcrypto -o bench_mldsa_357
 
-      - name: Smoke test OpenSSL 3.5.7 QUIC harness
+      - name: Fail-fast smoke test (assert reused == 1)
         working-directory: openssl_bench
         run: |
           LD_LIBRARY_PATH=$OPENSSL_LIBDIR ./bench_quic_357 server 127.0.0.1 45001 certs/mldsa65_cert.pem certs/mldsa65_key.pem 1 1 &
           SPID=$!
           sleep 1
-          LD_LIBRARY_PATH=$OPENSSL_LIBDIR ./bench_quic_357 client 127.0.0.1 45001 3 1
+          OUT=$(LD_LIBRARY_PATH=$OPENSSL_LIBDIR ./bench_quic_357 client 127.0.0.1 45001 3 1)
           kill $SPID 2>/dev/null || true
+          echo "$OUT"
+          echo "$OUT" | grep -q ",1$" || (echo "ERROR: session resumption did not trigger (reused != 1)" && exit 1)
 
-      - name: Run ML-DSA microbenchmark and interleaved QUIC sweep
+      - name: Run 4 resumed profiles interleaved sweep
         working-directory: openssl_bench
         run: |
-          LD_LIBRARY_PATH=$OPENSSL_LIBDIR ./bench_mldsa_357 certs/mldsa44_key.pem certs/mldsa65_key.pem | tee ../openssl_results/mldsa357_micro.txt
           sudo python3 run_interleaved.py \
             --bin ./bench_quic_357 \
             --lib-path $OPENSSL_LIBDIR \
             --cert-dir certs \
             --out-dir ../openssl_results \
+            --profiles mldsa44_res,mldsa65_res,mldsa44_noval_res,mldsa65_noval_res \
             --blocks 40 \
             --trials-per-block 25 \
-            --workers 14
+            --workers 16
 
       - uses: actions/upload-artifact@v4
         with:
-          name: patha-openssl-357
+          name: patha-openssl-357-resumed
           path: openssl_results/
