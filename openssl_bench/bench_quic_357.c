@@ -104,7 +104,7 @@ static int run_server(const char *bind_ip, int port, const char *cert_path,
             continue;
         }
         SSL_set_blocking_mode(conn, 1);
-        if (accepted == 0 && need_warmup) {
+        if (need_warmup && accepted < 3) {
             unsigned char b = 0x5A;
             SSL_write(conn, &b, 1);
         }
@@ -162,9 +162,9 @@ static int run_client_one(SSL_CTX *ctx, const struct sockaddr_in *sa, int use_se
     if (read_ticket) {
         unsigned char buf[16];
         SSL_read(ssl, buf, 1);
-        for (int k = 0; k < 20 && g_saved_sess == NULL; k++) {
+        for (int k = 0; k < 200 && g_saved_sess == NULL; k++) {
             SSL_handle_events(ssl);
-            usleep(5000);
+            usleep(10000);
         }
     }
     unsigned char ack = 0xA5;
@@ -192,12 +192,10 @@ static int run_client(const char *srv_ip, int port, int trials, int resumed) {
     inet_pton(AF_INET, srv_ip, &sa.sin_addr);
 
     if (resumed) {
-        double wms = 0.0;
-        long wr = 0;
-        if (run_client_one(ctx, &sa, 0, 1, &wms, &wr) != 0) {
-            fprintf(stderr, "warmup handshake failed\n");
-            SSL_CTX_free(ctx);
-            return 2;
+        for (int w = 0; w < 3 && g_saved_sess == NULL; w++) {
+            double wms = 0.0;
+            long wr = 0;
+            run_client_one(ctx, &sa, 0, 1, &wms, &wr);
         }
         if (g_saved_sess == NULL) {
             fprintf(stderr, "warmup did not capture session ticket\n");
