@@ -152,6 +152,7 @@ def main():
     parser.add_argument("--lib-path", required=True)
     parser.add_argument("--cert-dir", required=True)
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--profiles", default="ed25519,mldsa44_cold,mldsa44_res,mldsa65_cold,mldsa65_res,mldsa44_noval_res,mldsa65_noval_res")
     parser.add_argument("--blocks", type=int, default=40)
     parser.add_argument("--trials-per-block", type=int, default=25)
     parser.add_argument("--workers", type=int, default=14)
@@ -162,11 +163,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     cert_dir = Path(args.cert_dir)
 
-    profiles = [
-        "ed25519", "mldsa44_cold", "mldsa44_res",
-        "mldsa65_cold", "mldsa65_res",
-        "mldsa44_noval_res", "mldsa65_noval_res",
-    ]
+    profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
     losses = [0, 1, 2, 5]
     rng = random.Random(args.seed)
     tasks = []
@@ -210,7 +207,7 @@ def main():
     finally:
         teardown_namespaces(args.workers)
 
-    raw_csv = out_dir / "openssl357_quic_raw_trials.csv"
+    raw_csv = out_dir / "openssl357_quic_resumed_raw.csv"
     with raw_csv.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["profile", "loss_pct", "block", "trial_idx", "latency_ms", "reused"])
         w.writeheader()
@@ -239,7 +236,7 @@ def main():
                 "pto_rate": round(float(np.mean(vals >= pto_thresh)), 4),
             })
 
-    sum_json = out_dir / "openssl357_quic_summary.json"
+    sum_json = out_dir / "openssl357_quic_resumed_summary.json"
     sum_json.write_text(json.dumps(summary, indent=2))
     print(f"Completed {len(all_rows)} trials across {len(summary)} cells.")
 
