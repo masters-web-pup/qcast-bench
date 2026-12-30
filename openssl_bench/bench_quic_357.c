@@ -24,13 +24,13 @@ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *ou
     }
     return SSL_TLSEXT_ERR_OK;
 }
+
 static int new_sess_cb(SSL *ssl, SSL_SESSION *sess) {
     (void)ssl;
     if (g_saved_sess == NULL) {
         g_saved_sess = SSL_SESSION_dup(sess);
     }
     return 0;
-}
 }
 
 static double elapsed_ms(struct timespec t0, struct timespec t1) {
