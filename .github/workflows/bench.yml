@@ -1,4 +1,4 @@
-name: PathA_Unified_Benchmarks
+name: PathA_OpenSSL_357_Only
 
 on:
   workflow_dispatch:
@@ -6,179 +6,6 @@ on:
     branches: [ main ]
 
 jobs:
-  shadow_patha:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [ qcast_telemetry_stop, seacast_fdc6, mldsa_churn_bridge, sybil_contention_10s, adv_h2_stall15 ]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go 1.24
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
-      - name: Install Shadow post-3699
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            cmake findutils libc-dbg libglib2.0-0 libglib2.0-dev make \
-            netbase python3 python3-networkx python3-numpy xz-utils util-linux gcc g++ \
-            pkg-config libclang-dev
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          export PATH="$HOME/.cargo/bin:$PATH"
-          git clone --depth 1 https://github.com/shadow/shadow.git /tmp/shadow
-          cd /tmp/shadow
-          ./setup build --clean --jobs $(nproc)
-          ./setup install
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-      - name: Build relay binary
-        working-directory: relay
-        run: |
-          go mod tidy
-          go build -o qcast-relay main.go
-
-      - name: Run shard qcast_telemetry_stop
-        if: matrix.shard == 'qcast_telemetry_stop'
-        working-directory: relay
-        run: |
-          mkdir -p ../results
-          for SEED in 42 43 44 45 46 47 48 49 50 51; do
-            TAG="pa_qcast_50_25_1p_xatu_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --xatu-rtt --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_qcast_50_25_4p_sync_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 4 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_qcast_50_25_8p_stag_stop_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-          for SEED in 42 43 44 45 46; do
-            TAG="pa_qcast_50_25_8p_stag_nostop_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 8 --stagger-batch 2 --stagger-ms 750 --no-stop-on-decode --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-
-      - name: Run shard seacast_fdc6
-        if: matrix.shard == 'seacast_fdc6'
-        working-directory: relay
-        run: |
-          mkdir -p ../results
-          for SEED in 42 43 44 45 46 47 48 49 50 51; do
-            TAG="pa_seacast6_50_25_1p_xatu_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode seacast --seacast-fdc 6 --seacast-cancel --home-bw 25 --home-down-bw 50 --proofs 1 --xatu-rtt --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_seacast6_50_25_4p_sync_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode seacast --seacast-fdc 6 --seacast-cancel --home-bw 25 --home-down-bw 50 --proofs 4 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_seacast6_50_25_8p_stag_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode seacast --seacast-fdc 6 --seacast-cancel --home-bw 25 --home-down-bw 50 --proofs 8 --stagger-batch 2 --stagger-ms 750 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-
-      - name: Run shard mldsa_churn_bridge
-        if: matrix.shard == 'mldsa_churn_bridge'
-        working-directory: relay
-        run: |
-          mkdir -p ../results
-          for SEED in 42 43 44 45 46 47 48 49 50 51; do
-            TAG="pa_churn_warm_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --xatu-rtt --churn-pct 0.10 --warm-pool --mldsa-profile mldsa44 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_churn_cold44_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --xatu-rtt --churn-pct 0.10 --mldsa-profile mldsa44 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_churn_cold65_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --xatu-rtt --churn-pct 0.10 --mldsa-profile mldsa65 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-
-      - name: Run shard sybil_contention_10s
-        if: matrix.shard == 'sybil_contention_10s'
-        working-directory: relay
-        run: |
-          mkdir -p ../results
-          for SEED in 42 43 44 45 46 47 48 49 50 51; do
-            TAG="pa_sybil4p_1pref_gate_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 4 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes 1 --honest-churn 5 --shared-cpu --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_sybil4p_5pref_gate_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 4 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes 5 --honest-churn 5 --shared-cpu --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_sybil4p_5pref_nogate_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 4 --sybil-nodes 10 --sybil-reconnect --sybil-prefixes 5 --honest-churn 5 --shared-cpu --no-dos-gate --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-
-      - name: Run shard adv_h2_stall15
-        if: matrix.shard == 'adv_h2_stall15'
-        working-directory: relay
-        run: |
-          mkdir -p ../results
-          for SEED in 42 43 44 45 46 47 48 49 50 51; do
-            TAG="pa_hrace33_50_25_1p_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --byz-hrace-pct 0.33 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_stall15_4p_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 4 --byz-stall15 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-
-            TAG="pa_byz33_50_25_1p_s${SEED}"
-            rm -rf shadow.data
-            python3 gen_topo.py --nodes 100 --bin ./qcast-relay --mode qcast --home-bw 25 --home-down-bw 50 --proofs 1 --byz-pct 0.33 --seed $SEED --out shadow.yaml
-            shadow --progress false --parallelism 4 shadow.yaml
-            python3 parse_logs.py --shadow-data shadow.data --out ../results/shadow_${TAG}.csv | tee ../results/summary_${TAG}.txt
-          done
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: patha-shard-${{ matrix.shard }}
-          path: results/
-
   openssl_357_interleaved:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
@@ -196,8 +23,8 @@ jobs:
           cd /tmp/openssl
           ./Configure --prefix=/opt/openssl-3.5.7 --openssldir=/opt/openssl-3.5.7/ssl
           make -j$(nproc)
-          sudo make install_sw
-          sudo mkdir -p /opt/openssl-3.5.7/ssl
+          sudo make install_sw install_ssldirs
+          test -f /opt/openssl-3.5.7/ssl/openssl.cnf
 
       - name: Capture host metadata and generate certs
         working-directory: openssl_bench
@@ -205,8 +32,8 @@ jobs:
           mkdir -p certs ../openssl_results
           lscpu > ../openssl_results/lscpu.txt
           cat /proc/cpuinfo | head -n 40 > ../openssl_results/cpuinfo.txt
-          LD_LIBRARY_PATH=/opt/openssl-3.5.7/lib64:/opt/openssl-3.5.7/lib /opt/openssl-3.5.7/bin/openssl version -a > ../openssl_results/openssl_version.txt
           export LD_LIBRARY_PATH=/opt/openssl-3.5.7/lib64:/opt/openssl-3.5.7/lib
+          /opt/openssl-3.5.7/bin/openssl version -a > ../openssl_results/openssl_version.txt
           /opt/openssl-3.5.7/bin/openssl req -x509 -newkey ED25519 -nodes -keyout certs/ed25519_key.pem -out certs/ed25519_cert.pem -days 1 -subj "/CN=localhost"
           /opt/openssl-3.5.7/bin/openssl req -x509 -newkey ML-DSA-44 -nodes -keyout certs/mldsa44_key.pem -out certs/mldsa44_cert.pem -days 1 -subj "/CN=localhost"
           /opt/openssl-3.5.7/bin/openssl req -x509 -newkey ML-DSA-65 -nodes -keyout certs/mldsa65_key.pem -out certs/mldsa65_cert.pem -days 1 -subj "/CN=localhost"
@@ -237,18 +64,3 @@ jobs:
         with:
           name: patha-openssl-357
           path: openssl_results/
-
-  merge_patha_results:
-    needs: [ shadow_patha, openssl_357_interleaved ]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: patha-*
-          path: all-results
-          merge-multiple: true
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: qcast-patha-results
-          path: all-results/
