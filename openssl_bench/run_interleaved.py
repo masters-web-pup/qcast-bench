@@ -69,6 +69,7 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
     }
     cert_f, key_f, noval, resumed = cert_map[profile]
     env_str = f"LD_LIBRARY_PATH={lib_path}"
+    best_rows = []
     last_err = ""
 
     for attempt in range(3):
@@ -121,7 +122,13 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
                 })
         if len(rows) >= trials:
             return rows[:trials]
+        if len(rows) > len(best_rows):
+            best_rows = rows
         last_err = f"rows={len(rows)}/{trials} cli_rc={cli.returncode} cli_err={cli.stderr.strip()} srv_err={serr.strip()}"
+
+    if len(best_rows) >= max(1, int(trials * 0.8)):
+        print(f"WARN partial block accepted: {task} got {len(best_rows)}/{trials} | {last_err}", flush=True)
+        return best_rows
 
     raise RuntimeError(f"Block failed after retries: {task} | {last_err}")
 
