@@ -47,6 +47,15 @@ jobs:
           gcc -O2 -I/opt/openssl-3.5.7/include bench_quic_357.c -L$LIB_DIR -Wl,-rpath,$LIB_DIR -lssl -lcrypto -o bench_quic_357
           gcc -O2 -I/opt/openssl-3.5.7/include bench_mldsa_357.c -L$LIB_DIR -Wl,-rpath,$LIB_DIR -lcrypto -o bench_mldsa_357
 
+      - name: Smoke test OpenSSL 3.5.7 QUIC harness
+        working-directory: openssl_bench
+        run: |
+          LD_LIBRARY_PATH=$OPENSSL_LIBDIR ./bench_quic_357 server 127.0.0.1 45001 certs/mldsa65_cert.pem certs/mldsa65_key.pem 1 1 &
+          SPID=$!
+          sleep 1
+          LD_LIBRARY_PATH=$OPENSSL_LIBDIR ./bench_quic_357 client 127.0.0.1 45001 3 1
+          kill $SPID 2>/dev/null || true
+
       - name: Run ML-DSA microbenchmark and interleaved QUIC sweep
         working-directory: openssl_bench
         run: |
@@ -56,8 +65,8 @@ jobs:
             --lib-path $OPENSSL_LIBDIR \
             --cert-dir certs \
             --out-dir ../openssl_results \
-            --blocks 20 \
-            --trials-per-block 50 \
+            --blocks 40 \
+            --trials-per-block 25 \
             --workers 14
 
       - uses: actions/upload-artifact@v4
