@@ -144,7 +144,13 @@ static int run_client_one(SSL_CTX *ctx, const struct sockaddr_in *sa, int use_se
     SSL_set_alpn_protos(ssl, kAlpnWire, sizeof(kAlpnWire));
     SSL_set_blocking_mode(ssl, 1);
     if (use_sess && g_saved_sess != NULL) {
-        SSL_set_session(ssl, g_saved_sess);
+        SSL_SESSION *dup = SSL_SESSION_dup(g_saved_sess);
+        if (dup != NULL) {
+            SSL_set_session(ssl, dup);
+            SSL_SESSION_free(dup);
+        } else {
+            SSL_set_session(ssl, g_saved_sess);
+        }
     }
 
     struct timespec t0, t1;
@@ -182,7 +188,7 @@ static int run_client(const char *srv_ip, int port, int trials, int resumed) {
         return 1;
     }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
     SSL_CTX_sess_set_new_cb(ctx, new_sess_cb);
 
     struct sockaddr_in sa;
@@ -201,6 +207,10 @@ static int run_client(const char *srv_ip, int port, int trials, int resumed) {
             fprintf(stderr, "warmup did not capture session ticket\n");
             SSL_CTX_free(ctx);
             return 3;
+        }
+        if (!SSL_SESSION_is_resumable(g_saved_sess) || !SSL_SESSION_has_ticket(g_saved_sess)) {
+            fprintf(stderr, "captured session not resumable (resumable=%d ticket=%d)\n",
+                    SSL_SESSION_is_resumable(g_saved_sess), SSL_SESSION_has_ticket(g_saved_sess));
         }
     }
 
