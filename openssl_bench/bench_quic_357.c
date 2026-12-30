@@ -106,10 +106,10 @@ static int run_server(const char *bind_ip, int port, const char *cert_path,
         SSL_set_blocking_mode(conn, 1);
         if (accepted == 0 && need_warmup) {
             unsigned char b = 0x5A;
-            unsigned char ack = 0;
             SSL_write(conn, &b, 1);
-            SSL_read(conn, &ack, 1);
         }
+        unsigned char ack = 0;
+        SSL_read(conn, &ack, 1);
         accepted++;
         rapid_close(conn);
         SSL_free(conn);
@@ -161,14 +161,14 @@ static int run_client_one(SSL_CTX *ctx, const struct sockaddr_in *sa, int use_se
 
     if (read_ticket) {
         unsigned char buf[16];
-        unsigned char ack = 0xA5;
         SSL_read(ssl, buf, 1);
         for (int k = 0; k < 20 && g_saved_sess == NULL; k++) {
             SSL_handle_events(ssl);
             usleep(5000);
         }
-        SSL_write(ssl, &ack, 1);
     }
+    unsigned char ack = 0xA5;
+    SSL_write(ssl, &ack, 1);
 
     rapid_close(ssl);
     SSL_free(ssl);
