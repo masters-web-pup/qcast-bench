@@ -68,16 +68,16 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
         "mldsa65_noval_res": ("mldsa65_cert.pem", "mldsa65_key.pem", 1, 1),
     }
     cert_f, key_f, noval, resumed = cert_map[profile]
-    total_accepts = trials + (1 if resumed else 0)
     env_str = f"LD_LIBRARY_PATH={lib_path}"
+    last_err = ""
 
-    for attempt in range(2):
-        port = 44000 + slot * 100 + (block * 2 + attempt) % 100
+    for attempt in range(3):
+        port = 44000 + slot * 200 + (block * 3 + attempt) % 200
         srv_cmd = [
             "ip", "netns", "exec", ns_s, "env", env_str,
             bin_path, "server", ip_s, str(port),
             str(cert_dir / cert_f), str(cert_dir / key_f),
-            str(noval), str(total_accepts), str(resumed),
+            str(noval), str(resumed),
         ]
         cli_cmd = [
             "ip", "netns", "exec", ns_c, "env", env_str,
@@ -90,22 +90,22 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
             ready = srv.stdout.readline().strip()
             if ready != "READY":
                 srv.terminate()
-                srv.wait(timeout=5)
+                _, serr = srv.communicate(timeout=5)
+                last_err = f"srv not ready (got={ready!r}, rc={srv.returncode}, err={serr.strip()})"
                 continue
-            cli = subprocess.run(cli_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=150)
+            cli = subprocess.run(cli_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
         except subprocess.TimeoutExpired:
             srv.kill()
-            srv.wait(timeout=5)
+            _, serr = srv.communicate(timeout=5)
+            last_err = f"cli timeout (srv_err={serr.strip()})"
             continue
 
+        srv.terminate()
         try:
-            srv.wait(timeout=5)
+            _, serr = srv.communicate(timeout=5)
         except subprocess.TimeoutExpired:
-            srv.terminate()
-            try:
-                srv.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                srv.kill()
+            srv.kill()
+            _, serr = srv.communicate(timeout=5)
 
         rows = []
         for line in cli.stdout.splitlines():
@@ -119,10 +119,11 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
                     "latency_ms": float(parts[2]),
                     "reused": int(parts[3]),
                 })
-        if len(rows) > 0:
-            return rows
+        if len(rows) >= trials:
+            return rows[:trials]
+        last_err = f"rows={len(rows)}/{trials} cli_rc={cli.returncode} cli_err={cli.stderr.strip()} srv_err={serr.strip()}"
 
-    raise RuntimeError(f"Block failed after retries: {task}")
+    raise RuntimeError(f"Block failed after retries: {task} | {last_err}")
 
 
 def bootstrap_ci(arr: np.ndarray, q: float, seed: int, iters: int = 4000):
@@ -143,8 +144,8 @@ def main():
     parser.add_argument("--lib-path", required=True)
     parser.add_argument("--cert-dir", required=True)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--blocks", type=int, default=20)
-    parser.add_argument("--trials-per-block", type=int, default=50)
+    parser.add_argument("--blocks", type=int, default=40)
+    parser.add_argument("--trials-per-block", type=int, default=25)
     parser.add_argument("--workers", type=int, default=14)
     parser.add_argument("--seed", type=int, default=2027)
     args = parser.parse_args()
