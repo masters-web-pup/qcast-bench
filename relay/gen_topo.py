@@ -61,11 +61,20 @@ def main():
     parser.add_argument("--stagger-ms", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--byz-pct", type=float, default=0.0)
+    parser.add_argument("--byz-hrace-pct", type=float, default=0.0)
+    parser.add_argument("--byz-stall15", action="store_true")
     parser.add_argument("--sybil-nodes", type=int, default=0)
     parser.add_argument("--sybil-reconnect", action="store_true")
     parser.add_argument("--sybil-prefixes", type=int, default=1)
     parser.add_argument("--honest-churn", type=int, default=0)
     parser.add_argument("--no-dos-gate", action="store_true")
+    parser.add_argument("--shared-cpu", action="store_true")
+    parser.add_argument("--no-stop-on-decode", action="store_true")
+    parser.add_argument("--seacast-fdc", type=int, default=6)
+    parser.add_argument("--seacast-cancel", action="store_true")
+    parser.add_argument("--churn-pct", type=float, default=0.0)
+    parser.add_argument("--warm-pool", action="store_true")
+    parser.add_argument("--mldsa-profile", default="mldsa44", choices=["none", "mldsa44", "mldsa65"])
     parser.add_argument("--xatu-rtt", action="store_true")
     parser.add_argument("--out", default="shadow.yaml")
     args = parser.parse_args()
@@ -97,6 +106,9 @@ def main():
 
     byz_count = int(round((n - 1) * args.byz_pct))
     byz_set = set(rng.sample(range(1, n), byz_count)) if byz_count > 0 else set()
+    rem_candidates = [i for i in range(1, n) if i not in byz_set]
+    hrace_count = int(round((n - 1) * args.byz_hrace_pct))
+    hrace_set = set(rng.sample(rem_candidates, min(hrace_count, len(rem_candidates)))) if hrace_count > 0 else set()
     victim_dcs = set(dc_nodes[1:3]) if args.sybil_nodes > 0 else set()
 
     adj = {i: set() for i in range(n)}
@@ -115,9 +127,10 @@ def main():
         for peer in rng.sample(h_others, min(6, len(h_others))):
             adj[h].add(peer)
 
+    stop_time = "25s" if args.proofs >= 4 or args.byz_stall15 else "23s"
     lines = [
         "general:",
-        "  stop_time: 23s",
+        f"  stop_time: {stop_time}",
         "  model_unblocked_syscall_latency: true",
         "network:",
         "  graph:",
@@ -125,15 +138,35 @@ def main():
         "    inline: |",
     ] + build_gml(args.xatu_rtt) + ["hosts:"]
 
-    no_dos_flag = " -no-dos-gate" if args.no_dos_gate else ""
-    stagger_flags = f" -stagger-batch {args.stagger_batch} -stagger-ms {args.stagger_ms}" if args.stagger_batch > 0 else ""
+    common_flags = ""
+    if args.no_dos_gate:
+        common_flags += " -no-dos-gate"
+    if args.shared_cpu:
+        common_flags += " -shared-cpu"
+    if args.no_stop_on_decode:
+        common_flags += " -stop-on-decode=false"
+    if args.seacast_cancel:
+        common_flags += " -seacast-cancel"
+    if args.warm_pool:
+        common_flags += " -warm-pool"
+    if args.stagger_batch > 0:
+        common_flags += f" -stagger-batch {args.stagger_batch} -stagger-ms {args.stagger_ms}"
 
     for i in range(n):
         peer_str = ",".join(f"node{p}:5000" for p in sorted(adj[i]))
-        origin_flag = " -origin" if i == 0 else ""
-        dc_flag = " -dc" if i in dc_set else ""
-        victim_flag = " -victim" if i in victim_dcs else ""
-        byz_flag = " -byz-withhold" if i in byz_set else ""
+        node_flags = ""
+        if i == 0:
+            node_flags += " -origin"
+            if args.byz_stall15:
+                node_flags += " -byz-stall15"
+        if i in dc_set:
+            node_flags += " -dc"
+        if i in victim_dcs:
+            node_flags += " -victim"
+        if i in byz_set:
+            node_flags += " -byz-withhold"
+        if i in hrace_set:
+            node_flags += " -byz-hrace"
         prefix_id = 100 + i
 
         lines += [
@@ -143,7 +176,7 @@ def main():
             f'    bandwidth_up: "{bws_up[i]}"',
             "    processes:",
             f"      - path: {Path(args.bin).resolve()}",
-            f'        args: "-id {i} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs} -prefix-id {prefix_id} -up-mbps {up_mbps_val[i]}{stagger_flags}{origin_flag}{dc_flag}{victim_flag}{byz_flag}{no_dos_flag}"',
+            f'        args: "-id {i} -seed {args.seed} -listen 0.0.0.0:5000 -peers {peer_str} -mode {args.mode} -proofs {args.proofs} -prefix-id {prefix_id} -up-mbps {up_mbps_val[i]} -seacast-fdc {args.seacast_fdc} -churn-pct {args.churn_pct} -mldsa-profile {args.mldsa_profile}{common_flags}{node_flags}"',
             "        start_time: 1s",
             "        expected_final_state: running",
             "        environment:",
@@ -162,7 +195,7 @@ def main():
             f'    bandwidth_up: "{args.home_bw} Mbit"',
             "    processes:",
             f"      - path: {Path(args.bin).resolve()}",
-            f'        args: "-id {cid} -listen 0.0.0.0:5000 -peers {victim_str} -mode {args.mode} -prefix-id {c_prefix} -up-mbps {args.home_bw} -honest-churn{no_dos_flag}"',
+            f'        args: "-id {cid} -seed {args.seed} -listen 0.0.0.0:5000 -peers {victim_str} -mode {args.mode} -prefix-id {c_prefix} -up-mbps {args.home_bw} -honest-churn{common_flags}"',
             "        start_time: 1s",
             "        expected_final_state: running",
             "        environment:",
@@ -181,7 +214,7 @@ def main():
             '    bandwidth_up: "1 Gbit"',
             "    processes:",
             f"      - path: {Path(args.bin).resolve()}",
-            f'        args: "-id {sid} -listen 0.0.0.0:5000 -peers {victim_str} -mode {args.mode} -prefix-id {s_prefix} -up-mbps 1000 -sybil-flood{reconn_flag}"',
+            f'        args: "-id {sid} -seed {args.seed} -listen 0.0.0.0:5000 -peers {victim_str} -mode {args.mode} -prefix-id {s_prefix} -up-mbps 1000 -sybil-flood{reconn_flag}{common_flags}"',
             "        start_time: 1s",
             "        expected_final_state: running",
             "        environment:",
@@ -190,7 +223,7 @@ def main():
         ]
 
     Path(args.out).write_text("\n".join(lines) + "\n")
-    print(f"Generated {args.out} (mode={args.mode}, home={home_down}/{args.home_bw}M, xatu={args.xatu_rtt}, sybils={args.sybil_nodes}, seed={args.seed}).")
+    print(f"Generated {args.out} (mode={args.mode}, home={home_down}/{args.home_bw}M, xatu={args.xatu_rtt}, proofs={args.proofs}, seed={args.seed}).")
 
 
 if __name__ == "__main__":
