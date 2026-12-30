@@ -83,6 +83,7 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
         cli_cmd = [
             "ip", "netns", "exec", ns_c, "env", env_str,
             bin_path, "client", ip_s, str(port),
+            str(cert_dir / cert_f),
             str(trials), str(resumed),
         ]
 
