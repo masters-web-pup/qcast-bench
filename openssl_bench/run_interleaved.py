@@ -49,7 +49,6 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
     loss = task["loss"]
     trials = task["trials"]
     block = task["block"]
-    port = 44000 + slot * 10 + (block % 10)
     ip_s = f"10.201.{slot}.1"
     ns_s = f"ns_srv_{slot}"
     ns_c = f"ns_cli_{slot}"
@@ -72,35 +71,58 @@ def run_block(slot: int, bin_path: str, lib_path: str, cert_dir: Path, task: dic
     total_accepts = trials + (1 if resumed else 0)
     env_str = f"LD_LIBRARY_PATH={lib_path}"
 
-    srv_cmd = [
-        "ip", "netns", "exec", ns_s, "env", env_str,
-        bin_path, "server", ip_s, str(port),
-        str(cert_dir / cert_f), str(cert_dir / key_f),
-        str(noval), str(total_accepts),
-    ]
-    cli_cmd = [
-        "ip", "netns", "exec", ns_c, "env", env_str,
-        bin_path, "client", ip_s, str(port),
-        str(trials), str(resumed),
-    ]
+    for attempt in range(2):
+        port = 44000 + slot * 100 + (block * 2 + attempt) % 100
+        srv_cmd = [
+            "ip", "netns", "exec", ns_s, "env", env_str,
+            bin_path, "server", ip_s, str(port),
+            str(cert_dir / cert_f), str(cert_dir / key_f),
+            str(noval), str(total_accepts), str(resumed),
+        ]
+        cli_cmd = [
+            "ip", "netns", "exec", ns_c, "env", env_str,
+            bin_path, "client", ip_s, str(port),
+            str(trials), str(resumed),
+        ]
 
-    srv = subprocess.Popen(srv_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    cli = subprocess.run(cli_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180)
-    srv.wait(timeout=30)
+        srv = subprocess.Popen(srv_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            ready = srv.stdout.readline().strip()
+            if ready != "READY":
+                srv.terminate()
+                srv.wait(timeout=5)
+                continue
+            cli = subprocess.run(cli_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=150)
+        except subprocess.TimeoutExpired:
+            srv.kill()
+            srv.wait(timeout=5)
+            continue
 
-    rows = []
-    for line in cli.stdout.splitlines():
-        if line.startswith("TRIAL,"):
-            parts = line.split(",")
-            rows.append({
-                "profile": profile,
-                "loss_pct": loss,
-                "block": block,
-                "trial_idx": int(parts[1]),
-                "latency_ms": float(parts[2]),
-                "reused": int(parts[3]),
-            })
-    return rows
+        try:
+            srv.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.terminate()
+            try:
+                srv.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+
+        rows = []
+        for line in cli.stdout.splitlines():
+            if line.startswith("TRIAL,"):
+                parts = line.split(",")
+                rows.append({
+                    "profile": profile,
+                    "loss_pct": loss,
+                    "block": block,
+                    "trial_idx": int(parts[1]),
+                    "latency_ms": float(parts[2]),
+                    "reused": int(parts[3]),
+                })
+        if len(rows) > 0:
+            return rows
+
+    raise RuntimeError(f"Block failed after retries: {task}")
 
 
 def bootstrap_ci(arr: np.ndarray, q: float, seed: int, iters: int = 4000):
@@ -121,8 +143,8 @@ def main():
     parser.add_argument("--lib-path", required=True)
     parser.add_argument("--cert-dir", required=True)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--blocks", type=int, default=10)
-    parser.add_argument("--trials-per-block", type=int, default=100)
+    parser.add_argument("--blocks", type=int, default=20)
+    parser.add_argument("--trials-per-block", type=int, default=50)
     parser.add_argument("--workers", type=int, default=14)
     parser.add_argument("--seed", type=int, default=2027)
     args = parser.parse_args()
