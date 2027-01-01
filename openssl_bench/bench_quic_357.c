@@ -15,7 +15,7 @@
 #include <openssl/bio.h>
 
 #define MAX_ACTIVE_CONNS 64
-#define HANDSHAKE_TIMEOUT_MS 60000.0
+#define HANDSHAKE_TIMEOUT_MS 15000.0
 #define WARMUP_TICKET_TIMEOUT_MS 2000.0
 #define SERVER_DRAIN_TIMEOUT_MS 1500.0
 
@@ -58,7 +58,7 @@ static void close_slot(active_conn_t *slots, int *count, int idx) {
 }
 
 static int run_server(const char *ip, int port, const char *cert, const char *key,
-                      int no_validate, int enable_tickets) {
+                      int no_validate, int enable_tickets, int use_rpk) {
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
     signal(SIGPIPE, SIG_IGN);
@@ -80,20 +80,28 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
         SSL_CTX_free(ctx);
         return 1;
     }
+    if (use_rpk) {
+        unsigned char rpk_types[] = { TLSEXT_cert_type_rpk };
+        if (SSL_CTX_set1_server_cert_type(ctx, rpk_types, sizeof(rpk_types)) != 1) {
+            ERR_print_errors_fp(stderr);
+            SSL_CTX_free(ctx);
+            return 1;
+        }
+    }
     SSL_CTX_set_alpn_select_cb(ctx, alpn_cb, NULL);
     if (SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") != 1) {
         ERR_print_errors_fp(stderr);
         SSL_CTX_free(ctx);
         return 1;
     }
-    static const unsigned char sid_ctx[] = "qcast-357";
+    static const unsigned char sid_ctx[] = "qcast-35x";
     SSL_CTX_set_session_id_context(ctx, sid_ctx, (unsigned int)(sizeof(sid_ctx) - 1));
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
     SSL_CTX_set_num_tickets(ctx, enable_tickets ? 2 : 0);
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
-        perror("socket");
+        perror("server socket");
         SSL_CTX_free(ctx);
         return 1;
     }
@@ -111,7 +119,13 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
         return 1;
     }
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        perror("bind");
+        perror("server bind");
+        close(fd);
+        SSL_CTX_free(ctx);
+        return 1;
+    }
+    if (!BIO_socket_nbio(fd, 1)) {
+        perror("server BIO_socket_nbio");
         close(fd);
         SSL_CTX_free(ctx);
         return 1;
@@ -230,37 +244,56 @@ static int new_sess_cb(SSL *ssl, SSL_SESSION *sess) {
 }
 
 static int apply_saved_session(SSL *ssl) {
-    if (!saved_sess_der || saved_sess_len <= 0) return 0;
+    if (!saved_sess_der || saved_sess_len <= 0) {
+        fprintf(stderr, "apply_saved_session: no saved session\n");
+        return 0;
+    }
     const unsigned char *p = saved_sess_der;
     SSL_SESSION *s = d2i_SSL_SESSION(NULL, &p, saved_sess_len);
-    if (!s) return 0;
+    if (!s) {
+        fprintf(stderr, "apply_saved_session: d2i_SSL_SESSION failed\n");
+        ERR_print_errors_fp(stderr);
+        return 0;
+    }
     int ok = SSL_SESSION_is_resumable(s) && SSL_SESSION_has_ticket(s) && SSL_set_session(ssl, s) == 1;
+    if (!ok) {
+        fprintf(stderr, "apply_saved_session: resumable=%d ticket=%d\n",
+                SSL_SESSION_is_resumable(s), SSL_SESSION_has_ticket(s));
+        ERR_print_errors_fp(stderr);
+    }
     SSL_SESSION_free(s);
     return ok;
 }
 
 static double dial_once(SSL_CTX *ctx, const char *ip, int port,
-                        int use_resume, int is_warmup, int *reused_out) {
+                        int use_resume, int is_warmup, int *reused_out, int *ctype_out) {
     *reused_out = 0;
+    *ctype_out = -1;
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return -1.0;
+    if (fd < 0) {
+        perror("client socket");
+        return -1.0;
+    }
+    if (!BIO_socket_nbio(fd, 1)) {
+        perror("client BIO_socket_nbio");
+        close(fd);
+        return -1.0;
+    }
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) {
-        close(fd);
-        return -1.0;
-    }
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        fprintf(stderr, "invalid client target ip: %s\n", ip);
         close(fd);
         return -1.0;
     }
 
     SSL *ssl = SSL_new(ctx);
     if (!ssl) {
+        ERR_print_errors_fp(stderr);
         close(fd);
         return -1.0;
     }
@@ -270,11 +303,16 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port,
     SSL_set_blocking_mode(ssl, 0);
 
     BIO_ADDR *peer = BIO_ADDR_new();
-    if (peer) {
-        BIO_ADDR_rawmake(peer, AF_INET, &sa.sin_addr, sizeof(sa.sin_addr), sa.sin_port);
-        SSL_set1_initial_peer_addr(ssl, peer);
-        BIO_ADDR_free(peer);
+    if (!peer || !BIO_ADDR_rawmake(peer, AF_INET, &sa.sin_addr, sizeof(sa.sin_addr), sa.sin_port) ||
+        SSL_set1_initial_peer_addr(ssl, peer) != 1) {
+        fprintf(stderr, "SSL_set1_initial_peer_addr failed\n");
+        ERR_print_errors_fp(stderr);
+        if (peer) BIO_ADDR_free(peer);
+        SSL_free(ssl);
+        close(fd);
+        return -1.0;
     }
+    BIO_ADDR_free(peer);
 
     static const unsigned char alpn[] = {2, 'h', '3'};
     SSL_set_alpn_protos(ssl, alpn, sizeof(alpn));
@@ -290,11 +328,20 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port,
 
     double t0 = now_ms();
     int rc = 0;
+    int timed_out = 1;
     while (now_ms() - t0 < HANDSHAKE_TIMEOUT_MS) {
         rc = SSL_connect(ssl);
-        if (rc == 1) break;
+        if (rc == 1) {
+            timed_out = 0;
+            break;
+        }
         int err = SSL_get_error(ssl, rc);
-        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            timed_out = 0;
+            fprintf(stderr, "SSL_connect failed: rc=%d err=%d\n", rc, err);
+            ERR_print_errors_fp(stderr);
+            break;
+        }
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLIN;
@@ -303,19 +350,20 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port,
         SSL_handle_events(ssl);
     }
     double dt = now_ms() - t0;
+    if (timed_out) {
+        fprintf(stderr, "SSL_connect timed out after %.1f ms\n", dt);
+    }
 
     if (rc == 1) {
         *reused_out = (int)SSL_session_reused(ssl);
+        *ctype_out = SSL_get_negotiated_server_cert_type(ssl);
         if (is_warmup) {
             double w0 = now_ms();
-            int got_k = 0;
             while (now_ms() - w0 < WARMUP_TICKET_TIMEOUT_MS && saved_sess_len == 0) {
                 SSL_handle_events(ssl);
                 unsigned char tmp[16];
                 size_t rlen = 0;
-                if (SSL_read_ex(ssl, tmp, sizeof(tmp), &rlen) == 1 && rlen > 0) {
-                    got_k = 1;
-                }
+                SSL_read_ex(ssl, tmp, sizeof(tmp), &rlen);
                 if (saved_sess_len > 0) break;
                 struct pollfd pfd;
                 pfd.fd = fd;
@@ -323,7 +371,6 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port,
                 pfd.revents = 0;
                 poll(&pfd, 1, 5);
             }
-            (void)got_k;
             size_t wlen = 0;
             SSL_write_ex(ssl, "W", 1, &wlen);
             SSL_handle_events(ssl);
@@ -341,7 +388,7 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port,
     return rc == 1 ? dt : -1.0;
 }
 
-static int run_client(const char *ip, int port, int trials, int use_resume) {
+static int run_client(const char *ip, int port, int trials, int use_resume, int use_rpk) {
     signal(SIGPIPE, SIG_IGN);
 
     SSL_CTX *ctx = SSL_CTX_new(OSSL_QUIC_client_method());
@@ -352,6 +399,14 @@ static int run_client(const char *ip, int port, int trials, int use_resume) {
     SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    if (use_rpk) {
+        unsigned char rpk_types[] = { TLSEXT_cert_type_rpk };
+        if (SSL_CTX_set1_server_cert_type(ctx, rpk_types, sizeof(rpk_types)) != 1) {
+            ERR_print_errors_fp(stderr);
+            SSL_CTX_free(ctx);
+            return 1;
+        }
+    }
     if (SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768") != 1) {
         ERR_print_errors_fp(stderr);
         SSL_CTX_free(ctx);
@@ -362,38 +417,28 @@ static int run_client(const char *ip, int port, int trials, int use_resume) {
 
     if (use_resume) {
         for (int attempt = 0; attempt < 8 && saved_sess_len == 0; attempt++) {
-            int dummy = 0;
-            dial_once(ctx, ip, port, 0, 1, &dummy);
+            int dummy_r = 0, dummy_c = 0;
+            dial_once(ctx, ip, port, 0, 1, &dummy_r, &dummy_c);
         }
         if (saved_sess_len == 0) {
-            fprintf(stderr, "ERROR: failed to capture resumable session ticket during warmup\n");
-            SSL_CTX_free(ctx);
-            return 1;
-        }
-        const unsigned char *p = saved_sess_der;
-        SSL_SESSION *chk = d2i_SSL_SESSION(NULL, &p, saved_sess_len);
-        int ok = chk && SSL_SESSION_is_resumable(chk) && SSL_SESSION_has_ticket(chk);
-        if (chk) SSL_SESSION_free(chk);
-        if (!ok) {
-            fprintf(stderr, "ERROR: deserialized session not resumable\n");
-            free(saved_sess_der);
-            saved_sess_der = NULL;
-            saved_sess_len = 0;
+            fprintf(stderr, "ERROR: failed to capture resumable session ticket\n");
             SSL_CTX_free(ctx);
             return 1;
         }
     }
 
     int reused_ok = 0;
+    int rpk_ok = 0;
     int completed = 0;
     for (int i = 0; i < trials; i++) {
-        int reused = 0;
-        double dt = dial_once(ctx, ip, port, use_resume, 0, &reused);
+        int reused = 0, ctype = -1;
+        double dt = dial_once(ctx, ip, port, use_resume, 0, &reused, &ctype);
         if (dt >= 0.0) {
-            printf("TRIAL,%d,%.3f,%d\n", i, dt, reused);
+            printf("TRIAL,%d,%.3f,%d,%d\n", i, dt, reused, ctype);
             fflush(stdout);
             completed++;
             if (reused) reused_ok++;
+            if (ctype == TLSEXT_cert_type_rpk) rpk_ok++;
         }
     }
 
@@ -407,7 +452,11 @@ static int run_client(const char *ip, int port, int trials, int use_resume) {
         return 1;
     }
     if (use_resume && reused_ok == 0) {
-        fprintf(stderr, "ERROR: session resumption did not trigger (reused != 1)\n");
+        fprintf(stderr, "ERROR: session resumption did not trigger\n");
+        return 1;
+    }
+    if (use_rpk && !use_resume && rpk_ok == 0) {
+        fprintf(stderr, "ERROR: RFC 7250 RPK was not negotiated\n");
         return 1;
     }
     return 0;
@@ -415,21 +464,23 @@ static int run_client(const char *ip, int port, int trials, int use_resume) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s server <ip> <port> <cert> <key> [no_validate] [enable_tickets]\n", argv[0]);
-        fprintf(stderr, "       %s client <ip> <port> <trials> [use_resume]\n", argv[0]);
+        fprintf(stderr, "usage: %s server <ip> <port> <cert> <key> [no_validate] [tickets] [use_rpk]\n", argv[0]);
+        fprintf(stderr, "       %s client <ip> <port> <trials> [use_resume] [use_rpk]\n", argv[0]);
         return 1;
     }
     if (strcmp(argv[1], "server") == 0) {
         if (argc < 6) return 1;
         int no_val = argc > 6 ? atoi(argv[6]) : 0;
         int tickets = argc > 7 ? atoi(argv[7]) : 1;
-        return run_server(argv[2], atoi(argv[3]), argv[4], argv[5], no_val, tickets);
+        int rpk = argc > 8 ? atoi(argv[8]) : 0;
+        return run_server(argv[2], atoi(argv[3]), argv[4], argv[5], no_val, tickets, rpk);
     }
     if (strcmp(argv[1], "client") == 0) {
         if (argc < 5) return 1;
         int trials = atoi(argv[4]);
         int resume = argc > 5 ? atoi(argv[5]) : 0;
-        return run_client(argv[2], atoi(argv[3]), trials, resume);
+        int rpk = argc > 6 ? atoi(argv[6]) : 0;
+        return run_client(argv[2], atoi(argv[3]), trials, resume, rpk);
     }
     return 1;
 }
