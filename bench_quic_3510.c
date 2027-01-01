@@ -124,6 +124,12 @@ static int run_server(const char *ip, int port, const char *cert, const char *ke
         SSL_CTX_free(ctx);
         return 1;
     }
+    if (!BIO_socket_nbio(fd, 1)) {
+        perror("BIO_socket_nbio");
+        close(fd);
+        SSL_CTX_free(ctx);
+        return 1;
+    }
 
     uint64_t lflags = no_validate ? SSL_LISTENER_FLAG_NO_VALIDATE : 0;
     SSL *listener = SSL_new_listener(ctx, lflags);
@@ -254,16 +260,16 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port,
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1.0;
+    if (!BIO_socket_nbio(fd, 1)) {
+        close(fd);
+        return -1.0;
+    }
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, ip, &sa.sin_addr) != 1) {
-        close(fd);
-        return -1.0;
-    }
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         close(fd);
         return -1.0;
     }
@@ -303,7 +309,11 @@ static double dial_once(SSL_CTX *ctx, const char *ip, int port,
         rc = SSL_connect(ssl);
         if (rc == 1) break;
         int err = SSL_get_error(ssl, rc);
-        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) {
+            fprintf(stderr, "SSL_connect failed: rc=%d err=%d\n", rc, err);
+            ERR_print_errors_fp(stderr);
+            break;
+        }
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = POLLIN;
